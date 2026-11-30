@@ -9503,6 +9503,7 @@ document.addEventListener('keydown', (e) => {
   }
   if (e.key === 'Escape') {
     if (typeof closeTasbeehPane === 'function') closeTasbeehPane();
+    if (typeof closeMobileWidgetPane === 'function') closeMobileWidgetPane();
     document.querySelectorAll('.mo.open').forEach((m) => m.classList.remove('open'));
     ['ep', 'io-pop', 'tc-pop', 'startme-cols-pop'].forEach((id) => {
       const el = document.getElementById(id);
