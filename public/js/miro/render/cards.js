@@ -2242,19 +2242,20 @@ function buildMiroImage(card) {
   const img = document.createElement('img');
   img.className = 'mi-img';
   img.referrerPolicy = 'no-referrer';
-  img.alt = card.label || 'Image';
+  img.alt = card.label || card.fileName || card.file || 'Image';
   img.draggable = false;
   if (cap && cap.position === 'above') img.style.order = '2';
 
   if (typeof window.loadMiroCardImage === 'function') {
     window.loadMiroCardImage(card, img, el);
   } else {
-    img.src = card.imageUrl;
+    const fallbackUrl = card.src || card.url || card.imageUrl || card.img || card.thumb || card.imgbbUrl || '';
+    img.src = fallbackUrl;
     img.onerror = () => {
       img.style.display = 'none';
       const ph = document.createElement('div');
       ph.className = 'mi-placeholder';
-      if (card.imageUrl && card.imageUrl.includes('miro.com/api')) {
+      if (fallbackUrl && fallbackUrl.includes('miro.com/api')) {
         ph.innerHTML = '<span style="font-size: 2rem; margin-bottom: 8px;">⚠️</span><span style="font-size: 0.8rem; font-weight: 600; text-align: center; padding: 0 10px; line-height: 1.4; direction: rtl;">صورة ميرو الأصلية (انسخ كصورة للموبايل)</span>';
         ph.style.flexDirection = 'column';
       } else {
@@ -2271,15 +2272,21 @@ function buildMiroImage(card) {
   dlBtn.innerHTML = '⤓';
   dlBtn.onclick = async (e) => {
     e.stopPropagation();
-    const url = card.imageUrl || card.driveUrl || card.imgbbUrl;
-    const fileName = (card.label || 'image') + ((url && url.includes('.png')) ? '.png' : '.jpg');
+    const drvId = card.driveFileId || card.fileId || card.driveId;
+    const url = card.src || card.url || card.imageUrl || card.img || card.thumb || card.driveUrl || card.imgbbUrl || '';
+    const fileName = card.fileName || card.file || ((card.label || 'image') + ((url && url.includes('.png')) ? '.png' : '.jpg'));
     // 1. Try Local IndexedDB Vault or Google Drive Blob first
     if (typeof window.getImageVaultBlob === 'function') {
       const vaultBlob = await window.getImageVaultBlob([
         card.id ? `img_cid_${card.id}` : null,
-        card.driveFileId ? `img_drv_${card.driveFileId}` : null,
+        drvId ? `img_drv_${drvId}` : null,
         card.driveUrl,
+        drvId ? `https://lh3.googleusercontent.com/d/${drvId}` : null,
+        (card.src && /^https?:/.test(card.src)) ? card.src : null,
+        card.url,
         card.imageUrl,
+        card.img,
+        card.thumb,
         card.imgbbUrl
       ].filter(Boolean));
       if (vaultBlob) {
@@ -2291,8 +2298,8 @@ function buildMiroImage(card) {
         return;
       }
     }
-    if (card.driveFileId && typeof window.fetchDriveImageBlob === 'function') {
-      const driveBlob = await window.fetchDriveImageBlob(card.driveFileId, true);
+    if (drvId && typeof window.fetchDriveImageBlob === 'function') {
+      const driveBlob = await window.fetchDriveImageBlob(drvId, true);
       if (driveBlob) {
         const a = document.createElement('a');
         a.href = URL.createObjectURL(driveBlob);
@@ -2313,7 +2320,7 @@ function buildMiroImage(card) {
           a.click();
           setTimeout(() => URL.revokeObjectURL(a.href), 5000);
         })
-        .catch(() => { window.open(url, '_blank'); });
+        .catch(() => { window.open(card.driveUrl || url, '_blank'); });
     } else {
       const a = document.createElement('a');
       a.href = url; a.download = fileName; a.click();

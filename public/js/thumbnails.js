@@ -3,7 +3,7 @@
  * @description Handles fetching, caching, and generating thumbnail previews for URLs
  * @namespace SM.ui
  * @depends namespace.js, utils.js, offline.js
- * @provides window.buildMiroPlaceholder, window.loadThumbCached, window.queueCardFetch, window.updateCardThumb
+ * @provides window.buildMiroPlaceholder, window.loadThumbCached, window.queueCardFetch, window.updateCardThumb, window.getOrCreateQurangfxMiroPageFolder, window.uploadImageToGoogleDrive, window.fetchDriveImageBlob, window.loadMiroCardImage, window.queueSilentDriveBackup, window.createLightPreview, window.sanitizeDrivePageId
  * @safety Do not overload external thumbnail services (use caching headers)
  */
 /* ─── Fast Thumbnail Cache Engine ─── */
@@ -190,6 +190,10 @@ function createMicroPreview(base64OrUrl, maxDim = 80, quality = 0.45) {
   });
 }
 
+function createLightPreview(base64OrUrl, maxDim = 420, quality = 0.68) {
+  return createMicroPreview(base64OrUrl, maxDim, quality);
+}
+
 async function deleteImageVaultKey(key) {
   if (!key) return false;
   try {
@@ -254,109 +258,63 @@ async function getImageVaultBlob(keys) {
   } catch (e) { return null; }
 }
 
-// ─── Google Drive Image Cloud Storage (Primary Reliable Host) ───
-let _driveImgFolderPromise = null;
+// ─── Google Drive Image Cloud Storage (Isolated Qurangfx-Backyard Sync) ───
+// Strict isolation: NEVER touch StartMe-Miro (workspace JSON), osman_cal, WBS_Task_Images, or Visual Reminder.
+const QGFX_DRIVE_ROOT_FOLDER = 'Qurangfx-Backyard';
+const QGFX_DRIVE_MIRO_SUBFOLDER = 'miro';
+const _qgfxFolderPromises = new Map();
 
-async function getGoogleDriveActiveToken(interactive = false) {
-  if (window._googleAccessToken) {
-    const exp = parseInt(localStorage.getItem('sm_google_token_expiry') || '0', 10);
-    if (!exp || Date.now() < exp - 60000) return window._googleAccessToken;
-  }
-  const savedSm = localStorage.getItem('sm_google_token');
-  const savedSmExp = parseInt(localStorage.getItem('sm_google_token_expiry') || '0', 10);
-  if (savedSm && savedSmExp && Date.now() < savedSmExp - 60000) {
-    window._googleAccessToken = savedSm;
-    return savedSm;
-  }
-  let token = localStorage.getItem('gdrive_access_token');
-  const expiry = parseInt(localStorage.getItem('gdrive_token_expiry') || '0', 10);
-  if (token && expiry && Date.now() < expiry - 60000) {
-    return token;
-  }
-  if (typeof window.syncGoogleTokenFromCloud === 'function') {
-    try {
-      const cloudTok = await window.syncGoogleTokenFromCloud();
-      if (cloudTok) return cloudTok;
-    } catch (e) { /* ignore */ }
-  }
-  if (typeof window.ensureGoogleToken === 'function') {
-    try {
-      const ensured = await window.ensureGoogleToken();
-      if (ensured) return ensured;
-    } catch (e) { /* ignore NEEDS_AUTH */ }
-  }
-  if (interactive && typeof window.ensureGoogleTokenFresh === 'function') {
-    try {
-      const fresh = await window.ensureGoogleTokenFresh();
-      if (fresh) return fresh;
-    } catch (e) { /* ignore */ }
-  }
-  if (typeof window.requestGoogleDriveToken === 'function') {
-    try {
-      token = await window.requestGoogleDriveToken(interactive);
-      if (token) return token;
-    } catch (e) { /* ignore */ }
-  }
-  return window._googleAccessToken || localStorage.getItem('sm_google_token') || localStorage.getItem('gdrive_access_token') || null;
+function sanitizeDrivePageId(pageId) {
+  const clean = String(pageId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+  return clean || 'p0';
 }
 
-async function _fetchWithTimeout(url, options = {}, timeoutMs = 15000) {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+function _sanitizeDriveCardId(cardId) {
+  const clean = String(cardId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+  return clean || 'card';
+}
+
+function _clearQurangfxFolderCache(cleanPageId) {
   try {
-    return await fetch(url, { ...options, signal: ctrl.signal });
-  } finally {
-    clearTimeout(timer);
-  }
+    if (cleanPageId) localStorage.removeItem(`sm_qgfx_miro_page_${cleanPageId}`);
+    localStorage.removeItem('sm_qgfx_miro_folder_id');
+    localStorage.removeItem('sm_qgfx_backyard_folder_id');
+  } catch (e) { /* ignore */ }
 }
 
-async function getOrCreateDriveImagesFolder(token) {
-  if (!token) return null;
-  const cachedId = localStorage.getItem('sm_gdrive_img_folder_id');
+async function _findOrCreateQurangfxChildFolder(token, folderName, parentId, cacheKey) {
+  if (!token || !folderName) return null;
+  const cachedId = cacheKey ? localStorage.getItem(cacheKey) : null;
   if (cachedId) return cachedId;
-  if (_driveImgFolderPromise) return _driveImgFolderPromise;
 
-  _driveImgFolderPromise = (async () => {
+  const inflightKey = `${parentId || 'root'}:${folderName}`;
+  if (_qgfxFolderPromises.has(inflightKey)) {
+    return _qgfxFolderPromises.get(inflightKey);
+  }
+
+  const work = (async () => {
     try {
-      // 1. Get or create root StartMe-Miro folder
-      let rootFolderId = null;
-      if (typeof window.getOrCreateDriveFolder === 'function') {
-        rootFolderId = await Promise.race([
-          window.getOrCreateDriveFolder(token),
-          new Promise((r) => setTimeout(() => r(null), 10000))
-        ]);
-      } else {
-        const qRoot = encodeURIComponent(`name='StartMe-Miro' and mimeType='application/vnd.google-apps.folder' and trashed=false`);
-        const rRoot = await _fetchWithTimeout(`https://www.googleapis.com/drive/v3/files?q=${qRoot}&fields=files(id)`, {
-          headers: { 'Authorization': 'Bearer ' + token }
-        }, 10000);
-        if (rRoot.ok) {
-          const dRoot = await rRoot.json();
-          if (dRoot.files && dRoot.files.length > 0) rootFolderId = dRoot.files[0].id;
-        }
-      }
-
-      // 2. Look for 'Images' subfolder inside StartMe-Miro
-      const parentClause = rootFolderId ? ` and '${rootFolderId}' in parents` : '';
-      const qImg = encodeURIComponent(`name='Images' and mimeType='application/vnd.google-apps.folder' and trashed=false${parentClause}`);
-      const res = await _fetchWithTimeout(`https://www.googleapis.com/drive/v3/files?q=${qImg}&fields=files(id,name)`, {
+      const safeName = folderName.replace(/'/g, "\\'");
+      const parentExpr = parentId ? `'${parentId}' in parents` : `'root' in parents`;
+      const q = encodeURIComponent(`name='${safeName}' and mimeType='application/vnd.google-apps.folder' and trashed=false and ${parentExpr}`);
+      const res = await _fetchWithTimeout(`https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name)&pageSize=10`, {
         headers: { 'Authorization': 'Bearer ' + token }
       }, 10000);
       if (res.ok) {
         const data = await res.json();
         if (data.files && data.files.length > 0) {
-          localStorage.setItem('sm_gdrive_img_folder_id', data.files[0].id);
-          return data.files[0].id;
+          const foundId = data.files[0].id;
+          if (cacheKey) localStorage.setItem(cacheKey, foundId);
+          return foundId;
         }
       }
 
-      // 3. Create 'Images' folder
       const meta = {
-        name: 'Images',
-        mimeType: 'application/vnd.google-apps.folder'
+        name: folderName,
+        mimeType: 'application/vnd.google-apps.folder',
+        parents: parentId ? [parentId] : ['root']
       };
-      if (rootFolderId) meta.parents = [rootFolderId];
-      const createRes = await _fetchWithTimeout('https://www.googleapis.com/drive/v3/files', {
+      const createRes = await _fetchWithTimeout('https://www.googleapis.com/drive/v3/files?fields=id,name', {
         method: 'POST',
         headers: {
           'Authorization': 'Bearer ' + token,
@@ -367,20 +325,57 @@ async function getOrCreateDriveImagesFolder(token) {
       if (createRes.ok) {
         const created = await createRes.json();
         if (created && created.id) {
-          localStorage.setItem('sm_gdrive_img_folder_id', created.id);
+          if (cacheKey) localStorage.setItem(cacheKey, created.id);
           return created.id;
         }
       }
-      return rootFolderId;
+      return null;
     } catch (e) {
-      console.warn('[DriveImages] Folder check error:', e);
+      console.warn(`[QGFX-Drive] Folder lookup/create failed for "${folderName}":`, e);
       return null;
     } finally {
-      _driveImgFolderPromise = null;
+      _qgfxFolderPromises.delete(inflightKey);
     }
   })();
 
-  return _driveImgFolderPromise;
+  _qgfxFolderPromises.set(inflightKey, work);
+  return work;
+}
+
+async function getOrCreateQurangfxMiroPageFolder(token, pageId) {
+  if (!token) return null;
+  const cleanPageId = sanitizeDrivePageId(pageId);
+  const pageCacheKey = `sm_qgfx_miro_page_${cleanPageId}`;
+  const cachedPageFolder = localStorage.getItem(pageCacheKey);
+  if (cachedPageFolder) return cachedPageFolder;
+
+  const rootFolderId = await _findOrCreateQurangfxChildFolder(
+    token,
+    QGFX_DRIVE_ROOT_FOLDER,
+    null,
+    'sm_qgfx_backyard_folder_id'
+  );
+  if (!rootFolderId) return null;
+
+  const miroFolderId = await _findOrCreateQurangfxChildFolder(
+    token,
+    QGFX_DRIVE_MIRO_SUBFOLDER,
+    rootFolderId,
+    'sm_qgfx_miro_folder_id'
+  );
+  if (!miroFolderId) return null;
+
+  const pageFolderId = await _findOrCreateQurangfxChildFolder(
+    token,
+    cleanPageId,
+    miroFolderId,
+    pageCacheKey
+  );
+  return pageFolderId;
+}
+
+async function getOrCreateDriveImagesFolder(token, pageId) {
+  return getOrCreateQurangfxMiroPageFolder(token, pageId);
 }
 
 async function uploadImageToGoogleDrive(base64OrBlob, label = '', opts = {}) {
@@ -391,14 +386,23 @@ async function uploadImageToGoogleDrive(base64OrBlob, label = '', opts = {}) {
     const blob = typeof base64OrBlob === 'string' ? dataUrlToBlob(base64OrBlob) : base64OrBlob;
     if (!blob || !(await isValidImageBlob(blob))) return null;
 
-    let folderId = await getOrCreateDriveImagesFolder(token);
-    const ext = (blob.type && blob.type.includes('png')) ? 'png' : 'jpg';
-    const cleanLabel = (label || 'startmine_img').replace(/[^a-zA-Z0-9_\-\u0600-\u06FF]/g, '_').slice(0, 40);
-    const fileName = `${cleanLabel}_${Date.now()}.${ext}`;
+    const activePageId = opts.pageId || (typeof D !== 'undefined' && D && D.cur) || 'p0';
+    const cleanPageId = sanitizeDrivePageId(activePageId);
+    const cleanCardId = _sanitizeDriveCardId(opts.cardId || label);
+
+    let folderId = await getOrCreateQurangfxMiroPageFolder(token, cleanPageId);
+    if (!folderId) return null;
+
+    let ext = 'jpg';
+    if (blob.type && blob.type.includes('png')) ext = 'png';
+    else if (blob.type && blob.type.includes('webp')) ext = 'webp';
+
+    const fileName = `miro_${cleanPageId}_${cleanCardId}_${Date.now()}.${ext}`;
+    const driveFolder = QGFX_DRIVE_ROOT_FOLDER;
+    const drivePath = `${QGFX_DRIVE_ROOT_FOLDER}/${QGFX_DRIVE_MIRO_SUBFOLDER}/${cleanPageId}`;
 
     const buildForm = (fId) => {
-      const metadata = { name: fileName, mimeType: blob.type || 'image/jpeg' };
-      if (fId) metadata.parents = [fId];
+      const metadata = { name: fileName, mimeType: blob.type || 'image/jpeg', parents: [fId] };
       const f = new FormData();
       f.append('metadata', new Blob([JSON.stringify(metadata)], { type: 'application/json' }));
       f.append('file', blob);
@@ -424,10 +428,11 @@ async function uploadImageToGoogleDrive(base64OrBlob, label = '', opts = {}) {
       }
     }
 
-    // If cached folderId was deleted on Drive, clear cache and retry once
+    // If cached folderId was deleted/moved on Drive, clear isolated cache and retry once
     if (res.status === 404 && folderId) {
-      localStorage.removeItem('sm_gdrive_img_folder_id');
-      folderId = await getOrCreateDriveImagesFolder(token);
+      _clearQurangfxFolderCache(cleanPageId);
+      folderId = await getOrCreateQurangfxMiroPageFolder(token, cleanPageId);
+      if (!folderId) return null;
       res = await _fetchWithTimeout('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,thumbnailLink,webContentLink', {
         method: 'POST',
         headers: { 'Authorization': 'Bearer ' + token },
@@ -436,7 +441,7 @@ async function uploadImageToGoogleDrive(base64OrBlob, label = '', opts = {}) {
     }
 
     if (!res.ok) {
-      console.warn('[DriveImages] Upload HTTP error:', res.status);
+      console.warn('[QGFX-Drive] Upload HTTP error:', res.status);
       return null;
     }
 
@@ -444,9 +449,11 @@ async function uploadImageToGoogleDrive(base64OrBlob, label = '', opts = {}) {
     if (!fileData || !fileData.id) return null;
 
     const driveFileId = fileData.id;
-    const driveUrl = `https://lh3.googleusercontent.com/d/${driveFileId}`;
+    const driveUrl = `https://drive.google.com/file/d/${driveFileId}/view`;
+    const cdnUrl = `https://lh3.googleusercontent.com/d/${driveFileId}`;
+    const resolvedName = fileData.name || fileName;
 
-    // Make readable by link so <img> tags on any device can load it directly
+    // Make readable by link as non-blocking enhancement for CDN fallback
     _fetchWithTimeout(`https://www.googleapis.com/drive/v3/files/${driveFileId}/permissions`, {
       method: 'POST',
       headers: {
@@ -456,62 +463,92 @@ async function uploadImageToGoogleDrive(base64OrBlob, label = '', opts = {}) {
       body: JSON.stringify({ role: 'reader', type: 'anyone' })
     }, 8000).catch(() => {});
 
-    // Save to local IndexedDB Vault under Drive ID & URL
-    const vaultKeys = [`img_drv_${driveFileId}`, driveUrl];
+    // Save full blob to local IndexedDB Vault under Drive ID, view URL, CDN URL & card ID
+    const vaultKeys = [`img_drv_${driveFileId}`, driveUrl, cdnUrl];
     if (opts.cardId) vaultKeys.push(`img_cid_${opts.cardId}`);
     await saveImageVaultBlob(vaultKeys, blob);
 
-    console.log(`[DriveImages] ✅ Uploaded image to Google Drive: ${driveFileId}`);
+    console.log(`[QGFX-Drive] ✅ Uploaded image to ${drivePath}/${resolvedName} (${driveFileId})`);
     return {
       driveFileId,
+      driveFolder,
+      drivePath,
       driveUrl,
+      cdnUrl,
+      fileName: resolvedName,
+      file: resolvedName,
       thumbnailLink: fileData.thumbnailLink || `https://drive.google.com/thumbnail?id=${driveFileId}&sz=w2000`,
       webContentLink: fileData.webContentLink || ''
     };
   } catch (e) {
-    console.warn('[DriveImages] Upload error:', e);
+    console.warn('[QGFX-Drive] Upload error:', e);
     return null;
   }
 }
 
 async function fetchDriveImageBlob(driveFileId, interactive = false) {
   if (!driveFileId) return null;
+  const viewUrl = `https://drive.google.com/file/d/${driveFileId}/view`;
+  const cdnUrl = `https://lh3.googleusercontent.com/d/${driveFileId}`;
   // 1. Check local vault first
-  const cached = await getImageVaultBlob([`img_drv_${driveFileId}`, `https://lh3.googleusercontent.com/d/${driveFileId}`]);
+  const cached = await getImageVaultBlob([`img_drv_${driveFileId}`, viewUrl, cdnUrl]);
   if (cached) return cached;
 
-  // 2. Try authenticated Google Drive API download (CORS-friendly & 100% reliable)
+  // 2. Try authenticated Google Drive v3 API media download
   try {
-    const token = await getGoogleDriveActiveToken(interactive);
+    let token = await getGoogleDriveActiveToken(interactive);
     if (token) {
-      const resp = await _fetchWithTimeout(`https://www.googleapis.com/drive/v3/files/${driveFileId}?alt=media`, {
+      let resp = await _fetchWithTimeout(`https://www.googleapis.com/drive/v3/files/${driveFileId}?alt=media`, {
         headers: { 'Authorization': 'Bearer ' + token }
-      }, 12000);
+      }, 15000);
+      if (resp.status === 401 && interactive && typeof window.ensureGoogleTokenFresh === 'function') {
+        const freshToken = await window.ensureGoogleTokenFresh();
+        if (freshToken) {
+          token = freshToken;
+          resp = await _fetchWithTimeout(`https://www.googleapis.com/drive/v3/files/${driveFileId}?alt=media`, {
+            headers: { 'Authorization': 'Bearer ' + token }
+          }, 15000);
+        }
+      }
       if (resp.ok) {
         const blob = await resp.blob();
         if (await isValidImageBlob(blob)) {
-          await saveImageVaultBlob([`img_drv_${driveFileId}`, `https://lh3.googleusercontent.com/d/${driveFileId}`], blob);
+          await saveImageVaultBlob([`img_drv_${driveFileId}`, viewUrl, cdnUrl], blob);
           return blob;
         }
       }
     }
   } catch (e) {
-    console.warn('[DriveImages] API media fetch failed, trying CDN:', e);
+    console.warn('[QGFX-Drive] API media fetch failed:', e);
   }
   return null;
 }
 
-// ─── Silent Background Backup of Existing Images to Google Drive ───
+// ─── One-Time Background Migration / Backup of ImgBB & Local Images to Qurangfx-Backyard ───
 const _silentDriveBackupQueue = [];
 let _silentDriveBackupRunning = false;
 const _silentDriveBackedUpIds = new Set();
 
-function queueSilentDriveBackup(card, blobOrDataUrl) {
-  if (!card || !card.id || card.driveFileId || _silentDriveBackedUpIds.has(card.id)) return;
+function _extractDriveFileIdFromCard(card) {
+  if (!card) return null;
+  return card.driveFileId
+    || card.fileId
+    || card.driveId
+    || _extractDriveFileIdFromUrl(card.driveUrl)
+    || _extractDriveFileIdFromUrl(card.src)
+    || _extractDriveFileIdFromUrl(card.imageUrl)
+    || _extractDriveFileIdFromUrl(card.url)
+    || _extractDriveFileIdFromUrl(card.img)
+    || _extractDriveFileIdFromUrl(card.thumb)
+    || null;
+}
+
+function queueSilentDriveBackup(card, blobOrDataUrl, pageId) {
+  if (!card || !card.id || _extractDriveFileIdFromCard(card) || _silentDriveBackedUpIds.has(card.id)) return;
   const hasToken = window._googleAccessToken || localStorage.getItem('sm_google_token') || localStorage.getItem('gdrive_access_token');
   if (!hasToken) return;
   _silentDriveBackedUpIds.add(card.id);
-  _silentDriveBackupQueue.push({ card, blobOrDataUrl });
+  _silentDriveBackupQueue.push({ card, blobOrDataUrl, pageId: pageId || null });
   if (!_silentDriveBackupRunning) {
     _processSilentDriveBackupQueue();
   }
@@ -522,34 +559,61 @@ async function _processSilentDriveBackupQueue() {
   _silentDriveBackupRunning = true;
   while (_silentDriveBackupQueue.length > 0) {
     const item = _silentDriveBackupQueue.shift();
-    if (!item || !item.card || item.card.driveFileId) continue;
+    if (!item || !item.card || _extractDriveFileIdFromCard(item.card)) continue;
     try {
-      const res = await uploadImageToGoogleDrive(item.blobOrDataUrl, item.card.label || item.card.id, { cardId: item.card.id, interactive: false });
+      let pg = null;
+      let idx = -1;
+      if (typeof window.D !== 'undefined' && Array.isArray(D.pages)) {
+        pg = (item.pageId && D.pages.find(p => p && p.id === item.pageId))
+          || D.pages.find(p => p && Array.isArray(p.miroCards) && p.miroCards.some(c => c && c.id === item.card.id));
+        if (pg && Array.isArray(pg.miroCards)) {
+          idx = pg.miroCards.findIndex(c => c && c.id === item.card.id);
+        }
+      }
+      const targetPageId = (pg && pg.id) || item.pageId || (typeof D !== 'undefined' && D && D.cur) || 'p0';
+      const res = await uploadImageToGoogleDrive(
+        item.blobOrDataUrl,
+        item.card.label || item.card.id,
+        { cardId: item.card.id, pageId: targetPageId, interactive: false }
+      );
       if (res && res.driveFileId) {
+        const nowTs = Date.now();
         item.card.driveFileId = res.driveFileId;
+        item.card.driveFolder = res.driveFolder;
+        item.card.drivePath = res.drivePath;
         item.card.driveUrl = res.driveUrl;
-        if (item.card.imageUrl && (item.card.imageUrl.includes('ibb.co') || item.card.imageUrl.includes('imgbb.com'))) {
+        item.card.fileName = res.fileName;
+        item.card.file = res.file;
+        item.card.updatedAt = nowTs;
+        if (item.card.imageUrl && /ibb\.co|imgbb\.com/i.test(item.card.imageUrl) && !item.card.imgbbUrl) {
           item.card.imgbbUrl = item.card.imageUrl;
         }
-        item.card.imageUrl = res.driveUrl;
-        // Persist metadata quietly to Firebase & local storage if user is signed in
-        if (typeof window.D !== 'undefined' && Array.isArray(D.pages)) {
-          const pg = D.pages.find(p => p && Array.isArray(p.miroCards) && p.miroCards.some(c => c && c.id === item.card.id));
-          if (pg) {
-            const idx = pg.miroCards.findIndex(c => c && c.id === item.card.id);
-            if (idx !== -1 && typeof USER_ID !== 'undefined' && USER_ID && typeof firebase !== 'undefined') {
-              const baseRef = `users/${USER_ID}/startmine_pages/${pg.id}/miroCards/${idx}`;
-              firebase.database().ref(baseRef).update({
-                imageUrl: res.driveUrl,
-                driveFileId: res.driveFileId,
-                driveUrl: res.driveUrl,
-                imgbbUrl: item.card.imgbbUrl || null
-              }).catch(() => {});
-            }
-            if (typeof window.cachePageData === 'function') {
-              window.cachePageData(pg.id, pg);
-            }
-          }
+        if (item.card.src && /ibb\.co|imgbb\.com/i.test(item.card.src) && !item.card.imgbbUrl) {
+          item.card.imgbbUrl = item.card.src;
+        }
+        // Keep imageUrl pointing cleanly only if missing, or preserve Android schema cleanly
+        if (!item.card.src) {
+          const preview = await createLightPreview(item.blobOrDataUrl, 420, 0.68).catch(() => null);
+          if (preview) item.card.src = preview;
+        }
+
+        // Persist ONLY Drive metadata fields to Firebase without stripping Android fields or changing id/x/y/w/h/z
+        if (pg && idx !== -1 && typeof USER_ID !== 'undefined' && USER_ID && typeof firebase !== 'undefined') {
+          const baseRef = `users/${USER_ID}/startmine_pages/${pg.id}/miroCards/${idx}`;
+          const patch = {
+            driveFileId: res.driveFileId,
+            driveFolder: res.driveFolder,
+            drivePath: res.drivePath,
+            driveUrl: res.driveUrl,
+            fileName: res.fileName,
+            file: res.file,
+            updatedAt: nowTs
+          };
+          if (item.card.imgbbUrl) patch.imgbbUrl = item.card.imgbbUrl;
+          firebase.database().ref(baseRef).update(patch).catch(() => {});
+        }
+        if (pg && typeof window.cachePageData === 'function') {
+          window.cachePageData(pg.id, pg);
         }
       }
     } catch (e) { /* ignore silent backup error */ }
@@ -631,31 +695,48 @@ async function loadMiroCardImage(card, imgEl, containerEl) {
   const seq = (imgEl._loadSeq = (imgEl._loadSeq || 0) + 1);
   const isStale = () => imgEl._loadSeq !== seq;
 
-  const rawUrl = card.imageUrl || card.driveUrl || card.imgbbUrl || '';
-  const detectedDriveId = card.driveFileId || _extractDriveFileIdFromUrl(card.driveUrl) || _extractDriveFileIdFromUrl(rawUrl);
+  const rawUrl = card.src || card.url || card.imageUrl || card.img || card.thumb || card.imgbbUrl || '';
+  const detectedDriveId = _extractDriveFileIdFromCard(card);
   if (detectedDriveId) {
     card.driveFileId = detectedDriveId;
-    card.driveUrl = `https://lh3.googleusercontent.com/d/${detectedDriveId}`;
-    // Ensure Google Drive is always primary on card.imageUrl, keeping ImgBB strictly as backup in card.imgbbUrl
-    if (card.imageUrl && /ibb\.co|imgbb\.com/i.test(card.imageUrl)) {
-      if (!card.imgbbUrl) card.imgbbUrl = card.imageUrl;
-      card.imageUrl = card.driveUrl;
-    } else if (!card.imageUrl) {
-      card.imageUrl = card.driveUrl;
+    if (!card.driveUrl || !/drive\.google\.com\/file\/d\//.test(card.driveUrl)) {
+      card.driveUrl = `https://drive.google.com/file/d/${detectedDriveId}/view`;
+    }
+    if (card.imageUrl && /ibb\.co|imgbb\.com/i.test(card.imageUrl) && !card.imgbbUrl) {
+      card.imgbbUrl = card.imageUrl;
     }
   }
+  const cdnDriveUrl = card.driveFileId ? `https://lh3.googleusercontent.com/d/${card.driveFileId}` : '';
+
+  const httpCandidates = [card.src, card.url, card.imageUrl, card.img, card.thumb, card.imgbbUrl]
+    .filter(u => typeof u === 'string' && /^https?:\/\//i.test(u));
 
   const vaultKeys = [
     card.id ? `img_cid_${card.id}` : null,
     card.driveFileId ? `img_drv_${card.driveFileId}` : null,
     card.driveUrl || null,
-    card.imageUrl || null,
-    card.imgbbUrl || null
+    cdnDriveUrl || null,
+    ...httpCandidates
   ].filter(Boolean);
 
-  // Helper to remove any existing error/wake overlay and mark image as cleanly loaded
+  const previewDataUrl =
+    (card.thumbPreview && card.thumbPreview.startsWith('data:image') && card.thumbPreview) ||
+    (card.driveFileId && card.src && card.src.startsWith('data:image') && card.src) ||
+    (card.driveFileId && card.imageUrl && card.imageUrl.startsWith('data:image') && card.imageUrl) ||
+    '';
+
+  const _removeLoadingUi = () => {
+    if (!containerEl) return;
+    const oldLoad = containerEl.querySelector('.mi-loading-state');
+    if (oldLoad) oldLoad.remove();
+    const oldBadge = containerEl.querySelector('.mi-loading-badge');
+    if (oldBadge) oldBadge.remove();
+  };
+
+  // Helper to remove any existing error/loading overlay and mark image as cleanly loaded
   const markLoadedOk = (src) => {
     if (isStale()) return;
+    _removeLoadingUi();
     if (containerEl) {
       const oldPh = containerEl.querySelector('.mi-placeholder');
       if (oldPh) oldPh.remove();
@@ -668,17 +749,93 @@ async function loadMiroCardImage(card, imgEl, containerEl) {
     }
   };
 
-  // 0. Synchronous 0ms In-Memory Cache (eliminates any flash when switching tabs, panning, or rebuilding slices)
+  const _showLoadingUi = () => {
+    if (!containerEl || isStale()) return;
+    _removeLoadingUi();
+    if (previewDataUrl) {
+      const badge = document.createElement('div');
+      badge.className = 'mi-loading-badge';
+      badge.style.cssText = 'position:absolute;bottom:6px;left:6px;z-index:3;background:rgba(15,18,30,0.8);color:#c7d2fe;font-size:10px;padding:2px 6px;border-radius:4px;pointer-events:none;direction:rtl;';
+      badge.textContent = card.driveFileId ? '⏳ تحميل من Drive...' : '⏳ جاري التحميل...';
+      containerEl.appendChild(badge);
+    } else {
+      const oldPh = containerEl.querySelector('.mi-placeholder');
+      if (oldPh) oldPh.remove();
+      const loadingBox = document.createElement('div');
+      loadingBox.className = 'mi-loading-state';
+      loadingBox.style.cssText = 'position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;padding:10px;text-align:center;direction:rtl;background:rgba(20,24,38,0.86);color:#c7d2fe;border:1px dashed rgba(108,143,255,0.35);border-radius:8px;z-index:2;pointer-events:none;';
+      loadingBox.innerHTML = `<span style="font-size:1.25rem;">⏳</span><span style="font-size:0.72rem;font-weight:600;">${card.driveFileId ? 'جاري تحميل الصورة من Drive...' : 'جاري تحميل الصورة...'}</span>`;
+      containerEl.appendChild(loadingBox);
+    }
+  };
+
+  const _showFailureUi = (targetOpenUrl, retryFn, isDriveCard) => {
+    if (isStale() || !containerEl) return;
+    _removeLoadingUi();
+    if (previewDataUrl) {
+      imgEl.src = previewDataUrl;
+      imgEl.style.display = '';
+      imgEl.style.filter = '';
+      return;
+    }
+    imgEl.style.display = 'none';
+    const oldPh = containerEl.querySelector('.mi-placeholder');
+    if (oldPh) oldPh.remove();
+
+    const ph = document.createElement('div');
+    ph.className = 'mi-placeholder';
+    ph.style.cssText = 'display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;padding:10px;text-align:center;direction:rtl;background:rgba(20,24,38,0.92);color:#e4e4e4;width:100%;height:100%;box-sizing:border-box;border:1px dashed rgba(248,113,113,0.45);border-radius:8px;';
+
+    if (targetOpenUrl && targetOpenUrl.includes('miro.com/api')) {
+      ph.innerHTML = '<span style="font-size: 1.8rem;">⚠️</span><span style="font-size: 0.78rem; font-weight: 600;">صورة ميرو الأصلية (انسخ كصورة)</span>';
+    } else {
+      ph.innerHTML = `
+        <span style="font-size:1.4rem;">☁️</span>
+        <span style="font-size:0.72rem;font-weight:600;color:#fca5a5;line-height:1.3;">${isDriveCard ? 'تعذر تحميل الصورة من Google Drive' : 'تعذر تحميل الصورة مؤقتاً'}</span>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;justify-content:center;margin-top:2px;">
+          <button type="button" class="mi-wake-btn" style="background:#4f6ef7;color:#fff;border:none;border-radius:5px;padding:4px 8px;font-size:0.68rem;cursor:pointer;font-weight:600;">🔄 إعادة المحاولة</button>
+          ${targetOpenUrl ? '<button type="button" class="mi-open-btn" style="background:rgba(255,255,255,0.12);color:#ddd;border:1px solid rgba(255,255,255,0.2);border-radius:5px;padding:4px 8px;font-size:0.68rem;cursor:pointer;">🌐 فتح الرابط</button>' : ''}
+        </div>
+      `;
+      const wakeBtn = ph.querySelector('.mi-wake-btn');
+      const openBtn = ph.querySelector('.mi-open-btn');
+      if (wakeBtn && retryFn) {
+        wakeBtn.onclick = async (ev) => {
+          ev.stopPropagation();
+          wakeBtn.textContent = '⏳ جاري التحميل...';
+          wakeBtn.disabled = true;
+          const ok = await retryFn();
+          if (!ok && !isStale()) {
+            wakeBtn.textContent = '🔄 إعادة المحاولة';
+            wakeBtn.disabled = false;
+          }
+        };
+      }
+      if (openBtn && targetOpenUrl) {
+        openBtn.onclick = (ev) => {
+          ev.stopPropagation();
+          window.open(targetOpenUrl, '_blank', 'noopener,noreferrer');
+        };
+      }
+    }
+    containerEl.insertBefore(ph, imgEl);
+  };
+
+  // 0. Synchronous 0ms In-Memory Cache (eliminates flash when switching tabs, panning, or rebuilding slices)
   const memSrc = _getMemCachedSrc(vaultKeys);
   if (memSrc) {
     markLoadedOk(memSrc);
     return;
   }
 
-  // Show micro-preview synchronously BEFORE any async await if not yet loaded
-  if (card.thumbPreview && card.thumbPreview.startsWith('data:image') && imgEl.dataset.loadedOk !== '1') {
-    imgEl.src = card.thumbPreview;
-    imgEl.style.filter = 'blur(3px)';
+  // Show light JPEG preview synchronously (no blur for >=120px light preview) OR loading indicator so card never looks blank
+  if (previewDataUrl && imgEl.dataset.loadedOk !== '1') {
+    imgEl.src = previewDataUrl;
+    imgEl.style.display = '';
+    imgEl.style.filter = card.driveFileId && card.src && card.src.startsWith('data:image') ? '' : 'blur(2px)';
+  }
+  if (imgEl.dataset.loadedOk !== '1') {
+    _showLoadingUi();
   }
 
   // 1. Instant Local IndexedDB Vault (works 100% offline!)
@@ -693,29 +850,41 @@ async function loadMiroCardImage(card, imgEl, containerEl) {
     return;
   }
 
-  // 2. If base64 data URL directly on card, display & store in vault + queue Drive backup
-  if (rawUrl.startsWith('data:image')) {
+  // 2. If non-Drive base64 data URL directly on card, display & store in vault + queue Drive upload
+  if (!card.driveFileId && rawUrl.startsWith('data:image')) {
     _setMemCachedSrc(vaultKeys, rawUrl);
     markLoadedOk(rawUrl);
     const b = dataUrlToBlob(rawUrl);
     if (b) {
       await saveImageVaultBlob(vaultKeys, b);
-      if (!card.driveFileId) queueSilentDriveBackup(card, b);
+      queueSilentDriveBackup(card, b);
     }
     return;
   }
 
-  // 3. Google Drive Primary Cloud (Direct CDN without CORS block -> Authenticated API fallback)
-  if (card.driveFileId) {
-    // 3A. Try direct Google Drive public CDN links FIRST WITHOUT crossOrigin='anonymous'
-    // (Setting crossOrigin='anonymous' on Google Drive redirects causes false CORS failures on mobile/Chrome!)
+  // 3. Google Drive Primary Cloud (Authenticated Drive v3 API -> Direct CDN fallback)
+  const loadFromDrive = async (interactiveAuth = false) => {
+    if (!card.driveFileId || isStale()) return false;
+    // 3A. Authenticated Drive v3 ?alt=media FIRST (cached in memory + IDB as ObjectURL)
+    const driveBlob = await fetchDriveImageBlob(card.driveFileId, interactiveAuth);
+    if (isStale()) return true;
+    if (driveBlob) {
+      await saveImageVaultBlob(vaultKeys, driveBlob);
+      const objUrl = URL.createObjectURL(driveBlob);
+      _setMemCachedSrc(vaultKeys, objUrl);
+      imgEl.onload = () => { imgEl.style.filter = ''; };
+      markLoadedOk(objUrl);
+      return true;
+    }
+
+    // 3B. Fallback to direct Google Drive public CDN links without crossOrigin='anonymous'
     const driveUrls = [
       `https://lh3.googleusercontent.com/d/${card.driveFileId}`,
       `https://drive.google.com/thumbnail?id=${card.driveFileId}&sz=w2000`,
       `https://drive.google.com/uc?export=view&id=${card.driveFileId}`
     ];
     for (const dUrl of driveUrls) {
-      if (isStale()) return;
+      if (isStale()) return true;
       const loaded = await new Promise((resolve) => {
         const probe = new Image();
         probe.referrerPolicy = 'no-referrer';
@@ -731,39 +900,31 @@ async function loadMiroCardImage(card, imgEl, containerEl) {
         probe.onerror = () => { clearTimeout(t); resolve(false); };
         probe.src = dUrl;
       });
-      if (isStale()) return;
+      if (isStale()) return true;
       if (loaded) {
         _setMemCachedSrc(vaultKeys, dUrl);
         markLoadedOk(dUrl);
-        // Asynchronously cache blob into IndexedDB Vault in the background (non-blocking)
-        fetchDriveImageBlob(card.driveFileId, false).then((b) => {
-          if (b) saveImageVaultBlob(vaultKeys, b);
-        }).catch(() => {});
-        return;
+        return true;
       }
     }
+    return false;
+  };
 
-    // 3B. If public CDN link didn't load (e.g. restricted file permission), try authenticated Google Drive API download
-    const driveBlob = await fetchDriveImageBlob(card.driveFileId, false);
-    if (isStale()) return;
-    if (driveBlob) {
-      await saveImageVaultBlob(vaultKeys, driveBlob);
-      const objUrl = URL.createObjectURL(driveBlob);
-      _setMemCachedSrc(vaultKeys, objUrl);
-      imgEl.onload = () => { imgEl.style.filter = ''; };
-      markLoadedOk(objUrl);
-      return;
-    }
+  if (card.driveFileId) {
+    const driveOk = await loadFromDrive(false);
+    if (isStale() || driveOk) return;
   }
 
-  // 4. Staggered Backup Loader (ImgBB backup or non-Drive external URL)
-  // Pick non-Drive backup URL if Drive failed, or card.imageUrl if card is not on Drive
-  const backupCandidate = (card.driveFileId && card.imgbbUrl) ? card.imgbbUrl : (card.imageUrl || card.imgbbUrl);
-  if (!backupCandidate || (!card.imgbbUrl && card.driveFileId && /googleusercontent\.com|drive\.google\.com/i.test(backupCandidate))) {
-    // No external backup URL available; keep thumbPreview if present
-    if (card.thumbPreview && card.thumbPreview.startsWith('data:image')) {
-      imgEl.style.filter = '';
-    }
+  // 4. Legacy / Non-Drive External URL Loader (ImgBB one-time migration source or external https URL)
+  const backupCandidate = httpCandidates.find(
+    u => !/drive\.google\.com\/file\/d\//i.test(u) && !/googleusercontent\.com\/d\//i.test(u)
+  ) || '';
+  if (!backupCandidate) {
+    _showFailureUi(
+      card.driveUrl || (card.driveFileId ? `https://drive.google.com/file/d/${card.driveFileId}/view` : ''),
+      card.driveFileId ? () => loadFromDrive(true) : null,
+      Boolean(card.driveFileId)
+    );
     return;
   }
 
@@ -836,56 +997,8 @@ async function loadMiroCardImage(card, imgEl, containerEl) {
   const loadedOk = await attemptNetworkLoad();
   if (isStale() || imgEl.dataset.loadedOk === '1') return;
 
-  if (!loadedOk && containerEl) {
-    // If card has a valid thumbPreview, keep it visible without blur rather than hiding the image!
-    if (card.thumbPreview && card.thumbPreview.startsWith('data:image')) {
-      imgEl.src = card.thumbPreview;
-      imgEl.style.display = '';
-      imgEl.style.filter = '';
-      return;
-    }
-
-    imgEl.style.display = 'none';
-    const oldPh = containerEl.querySelector('.mi-placeholder');
-    if (oldPh) oldPh.remove();
-
-    const ph = document.createElement('div');
-    ph.className = 'mi-placeholder';
-    ph.style.cssText = 'display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;padding:10px;text-align:center;direction:rtl;background:rgba(20,24,38,0.92);color:#e4e4e4;width:100%;height:100%;box-sizing:border-box;border:1px dashed rgba(108,143,255,0.4);border-radius:8px;';
-
-    if (targetUrl.includes('miro.com/api')) {
-      ph.innerHTML = '<span style="font-size: 1.8rem;">⚠️</span><span style="font-size: 0.78rem; font-weight: 600;">صورة ميرو الأصلية (انسخ كصورة)</span>';
-    } else {
-      ph.innerHTML = `
-        <span style="font-size:1.4rem;">☁️</span>
-        <span style="font-size:0.72rem;font-weight:600;color:#aab8ff;line-height:1.3;">تعذر تحميل الصورة مؤقتاً</span>
-        <div style="display:flex;gap:6px;flex-wrap:wrap;justify-content:center;margin-top:2px;">
-          <button type="button" class="mi-wake-btn" style="background:#4f6ef7;color:#fff;border:none;border-radius:5px;padding:4px 8px;font-size:0.68rem;cursor:pointer;font-weight:600;">🔄 إعادة المحاولة</button>
-          <button type="button" class="mi-open-btn" style="background:rgba(255,255,255,0.12);color:#ddd;border:1px solid rgba(255,255,255,0.2);border-radius:5px;padding:4px 8px;font-size:0.68rem;cursor:pointer;">🌐 فتح الرابط</button>
-        </div>
-      `;
-      const wakeBtn = ph.querySelector('.mi-wake-btn');
-      const openBtn = ph.querySelector('.mi-open-btn');
-      if (wakeBtn) {
-        wakeBtn.onclick = async (ev) => {
-          ev.stopPropagation();
-          wakeBtn.textContent = '⏳ جاري التحميل...';
-          wakeBtn.disabled = true;
-          const ok = await attemptNetworkLoad(3);
-          if (!ok) {
-            wakeBtn.textContent = '🔄 إعادة المحاولة';
-            wakeBtn.disabled = false;
-          }
-        };
-      }
-      if (openBtn) {
-        openBtn.onclick = (ev) => {
-          ev.stopPropagation();
-          window.open(targetUrl, '_blank', 'noopener,noreferrer');
-        };
-      }
-    }
-    containerEl.insertBefore(ph, imgEl);
+  if (!loadedOk) {
+    _showFailureUi(targetUrl, () => attemptNetworkLoad(3), Boolean(card.driveFileId));
   }
 }
 
@@ -1179,9 +1292,12 @@ SM.ui.isValidImageBlob = isValidImageBlob;
 SM.ui.dataUrlToBlob = dataUrlToBlob;
 SM.ui.blobToDataUrl = blobToDataUrl;
 SM.ui.createMicroPreview = createMicroPreview;
+SM.ui.createLightPreview = createLightPreview;
+SM.ui.sanitizeDrivePageId = sanitizeDrivePageId;
 SM.ui.saveImageVaultBlob = saveImageVaultBlob;
 SM.ui.getImageVaultBlob = getImageVaultBlob;
 SM.ui.deleteImageVaultKey = deleteImageVaultKey;
+SM.ui.getOrCreateQurangfxMiroPageFolder = getOrCreateQurangfxMiroPageFolder;
 SM.ui.getOrCreateDriveImagesFolder = getOrCreateDriveImagesFolder;
 SM.ui.uploadImageToGoogleDrive = uploadImageToGoogleDrive;
 SM.ui.fetchDriveImageBlob = fetchDriveImageBlob;
@@ -1207,9 +1323,12 @@ window.isValidImageBlob = isValidImageBlob;
 window.dataUrlToBlob = dataUrlToBlob;
 window.blobToDataUrl = blobToDataUrl;
 window.createMicroPreview = createMicroPreview;
+window.createLightPreview = createLightPreview;
+window.sanitizeDrivePageId = sanitizeDrivePageId;
 window.saveImageVaultBlob = saveImageVaultBlob;
 window.getImageVaultBlob = getImageVaultBlob;
 window.deleteImageVaultKey = deleteImageVaultKey;
+window.getOrCreateQurangfxMiroPageFolder = getOrCreateQurangfxMiroPageFolder;
 window.getOrCreateDriveImagesFolder = getOrCreateDriveImagesFolder;
 window.uploadImageToGoogleDrive = uploadImageToGoogleDrive;
 window.fetchDriveImageBlob = fetchDriveImageBlob;

@@ -1916,15 +1916,29 @@ document.getElementById('miro-img-file').onchange = function (e) {
       const natW = tempImg.naturalWidth || 400;
       const natH = tempImg.naturalHeight || 300;
       const btn = document.getElementById('ok-miro-image');
+      const targetPageId = window._miroAddTargetPageId || (typeof D !== 'undefined' && D && D.cur) || 'p0';
+      const pendingCardId = uid();
 
       const compressed = await compressBase64(base64);
-      const thumbPreview = typeof window.createMicroPreview === 'function'
-        ? await window.createMicroPreview(compressed)
-        : null;
+      const thumbPreview = typeof window.createLightPreview === 'function'
+        ? await window.createLightPreview(compressed, 420, 0.68)
+        : (typeof window.createMicroPreview === 'function' ? await window.createMicroPreview(compressed, 420, 0.68) : null);
 
-      // Enable "Add Image" immediately so the user never has to wait or lose the image
-      const pendingUploadPromise = uploadImageSmart(compressed, { label: f.name || 'image' });
+      if (typeof window.saveImageVaultBlob === 'function') {
+        await window.saveImageVaultBlob([`img_cid_${pendingCardId}`], compressed);
+      }
+
+      // Start Google Drive upload immediately into Qurangfx-Backyard/miro/<pageId>/
+      const pendingUploadPromise = uploadImageSmart(compressed, {
+        cardId: pendingCardId,
+        pageId: targetPageId,
+        label: f.name || 'image',
+        naturalWidth: natW,
+        naturalHeight: natH
+      });
       _miroImgData = {
+        cardId: pendingCardId,
+        pageId: targetPageId,
         compressedBase64: compressed,
         thumbPreview,
         naturalW: natW,
@@ -1953,7 +1967,7 @@ document.getElementById('ok-miro-image').onclick = async () => {
   _miroImgData = null;
 
   const label = document.getElementById('miro-img-label').value.trim();
-  const targetPageId = window._miroAddTargetPageId || D.cur;
+  const targetPageId = imgData.pageId || window._miroAddTargetPageId || D.cur;
   const page = D.pages.find(p => p.id === targetPageId) || cp();
   if (!page.miroCards) page.miroCards = [];
   const zoom = (page.zoom || 100) / 100;
@@ -1976,29 +1990,37 @@ document.getElementById('ok-miro-image').onclick = async () => {
     w = maxW;
   }
 
-  const cardId = uid();
+  const cardId = imgData.cardId || uid();
   if (typeof window.saveImageVaultBlob === 'function' && imgData.compressedBase64) {
     await window.saveImageVaultBlob([`img_cid_${cardId}`], imgData.compressedBase64);
   }
 
+  const nowTs = Date.now();
   const upRes = imgData.uploadResult;
-  const initialUrl = (upRes && upRes.url) ? upRes.url : imgData.compressedBase64;
+  const maxZ = page.miroCards.reduce((m, c) => Math.max(m, Number((c && c.z) || 0)), 0);
 
   const card = {
     id: cardId,
     type: 'image',
-    imageUrl: initialUrl,
     label: label || '',
     x: cx - w / 2,
     y: cy - h / 2,
     w,
     h,
+    z: maxZ + 1,
+    src: imgData.thumbPreview || '',
+    naturalWidth: imgData.naturalW,
+    naturalHeight: imgData.naturalH,
+    updatedAt: nowTs
   };
   if (imgData.thumbPreview) card.thumbPreview = imgData.thumbPreview;
-  if (upRes) {
-    if (upRes.driveFileId) card.driveFileId = upRes.driveFileId;
-    if (upRes.driveUrl) card.driveUrl = upRes.driveUrl;
-    if (upRes.imgbbUrl) card.imgbbUrl = upRes.imgbbUrl;
+  if (upRes && upRes.driveFileId) {
+    card.driveFileId = upRes.driveFileId;
+    card.driveFolder = upRes.driveFolder || 'Qurangfx-Backyard';
+    card.drivePath = upRes.drivePath;
+    card.driveUrl = upRes.driveUrl;
+    card.fileName = upRes.fileName;
+    card.file = upRes.file;
   }
 
   page.miroCards.push(card);
@@ -2007,6 +2029,16 @@ document.getElementById('ok-miro-image').onclick = async () => {
     buildCols();
   } else {
     buildMiroCanvas();
+  }
+
+  if (!card.driveFileId && imgData.uploadPromise) {
+    imgData.uploadPromise.then(async (res) => {
+      if (res && res.driveFileId) {
+        await _applyDriveUploadToCard(card, res, page);
+      } else {
+        await localizeCardImageUrl(card, page.id, imgData.compressedBase64);
+      }
+    }).catch(() => {});
   }
   if (typeof buildOutline === 'function') buildOutline();
   window._miroAddTargetPageId = null;
@@ -2072,33 +2104,8 @@ function compressBase64(base64, maxDim = 1600, quality = 0.82) {
 }
 window.compressBase64 = compressBase64;
 
-async function uploadToImgBBOnly(compressedBase64) {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 14000);
-  try {
-    const raw = compressedBase64.split(',')[1];
-    if (!raw || raw.length < 100) return null;
-    const fd = new FormData();
-    fd.append('image', raw);
-    const resp = await fetch(`https://api.imgbb.com/1/upload?key=${getImgBBKey()}`, {
-      method: 'POST',
-      body: fd,
-      signal: ctrl.signal
-    });
-    const data = await resp.json();
-    if (data && data.success && data.data && data.data.url) {
-      return data.data.url;
-    }
-    return null;
-  } catch (e) {
-    console.warn('[uploadToImgBBOnly] Error:', e);
-    return null;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-// Smart Dual-Cloud Upload: Local IndexedDB Vault + Google Drive (Primary) + ImgBB (Mirror)
+// Primary Cloud Upload: Local IndexedDB Vault + Google Drive (Qurangfx-Backyard/miro/<pageId>/)
+// ImgBB uploads are disabled for new images in favor of two-way Drive sync with Android.
 async function uploadImageSmart(base64, opts = {}) {
   try {
     const compressed = base64.startsWith('data:image') ? await compressBase64(base64) : base64;
@@ -2108,53 +2115,71 @@ async function uploadImageSmart(base64, opts = {}) {
       return null;
     }
 
-    const thumbPreview = typeof window.createMicroPreview === 'function'
-      ? await window.createMicroPreview(compressed)
-      : null;
+    let naturalWidth = Number(opts.naturalWidth || 0) || 0;
+    let naturalHeight = Number(opts.naturalHeight || 0) || 0;
+    if ((!naturalWidth || !naturalHeight) && compressed.startsWith('data:image')) {
+      const dims = await new Promise((resolve) => {
+        const im = new Image();
+        im.onload = () => resolve({ w: im.naturalWidth || 0, h: im.naturalHeight || 0 });
+        im.onerror = () => resolve({ w: 0, h: 0 });
+        im.src = compressed;
+      });
+      naturalWidth = naturalWidth || dims.w;
+      naturalHeight = naturalHeight || dims.h;
+    }
+
+    const lightPreview = typeof window.createLightPreview === 'function'
+      ? await window.createLightPreview(compressed, 420, 0.68)
+      : (typeof window.createMicroPreview === 'function' ? await window.createMicroPreview(compressed, 420, 0.68) : null);
 
     if (opts.cardId && typeof window.saveImageVaultBlob === 'function') {
       await window.saveImageVaultBlob([`img_cid_${opts.cardId}`], compressed);
     }
 
-    // Run Google Drive upload and (unless already hosted on ImgBB) ImgBB upload in parallel
-    const shouldUploadImgBB = !opts.skipImgBB && !opts.existingImgbbUrl;
-    const [driveRes, uploadedImgbbUrl] = await Promise.all([
-      typeof window.uploadImageToGoogleDrive === 'function'
-        ? window.uploadImageToGoogleDrive(compressed, opts.label || opts.cardId || 'startmine_img', {
-            cardId: opts.cardId,
-            interactive: Boolean(opts.interactive)
-          })
-        : Promise.resolve(null),
-      shouldUploadImgBB ? uploadToImgBBOnly(compressed) : Promise.resolve(opts.existingImgbbUrl || null)
-    ]);
+    const targetPageId = opts.pageId || (typeof D !== 'undefined' && D && D.cur) || 'p0';
+    const driveRes = typeof window.uploadImageToGoogleDrive === 'function'
+      ? await window.uploadImageToGoogleDrive(compressed, opts.label || opts.cardId || 'image', {
+          cardId: opts.cardId,
+          pageId: targetPageId,
+          interactive: Boolean(opts.interactive)
+        })
+      : null;
 
-    const driveUrl = driveRes ? driveRes.driveUrl : null;
-    const driveFileId = driveRes ? driveRes.driveFileId : null;
-    const imgbbUrl = uploadedImgbbUrl || opts.existingImgbbUrl || null;
-    // Prefer Google Drive URL if available, otherwise ImgBB URL
-    const primaryUrl = driveUrl || imgbbUrl || null;
+    if (!driveRes || !driveRes.driveFileId) {
+      return null;
+    }
+
+    const driveFileId = driveRes.driveFileId;
+    const driveUrl = driveRes.driveUrl; // https://drive.google.com/file/d/<id>/view
+    const cdnUrl = driveRes.cdnUrl || `https://lh3.googleusercontent.com/d/${driveFileId}`;
 
     if (typeof window.saveImageVaultBlob === 'function') {
       const keys = [
         opts.cardId ? `img_cid_${opts.cardId}` : null,
-        driveFileId ? `img_drv_${driveFileId}` : null,
+        `img_drv_${driveFileId}`,
         driveUrl,
-        imgbbUrl,
-        primaryUrl
+        cdnUrl
       ].filter(Boolean);
       if (keys.length) {
         await window.saveImageVaultBlob(keys, compressed);
       }
     }
 
-    if (!primaryUrl) return null;
-
     return {
-      url: primaryUrl,
+      url: cdnUrl,
+      cdnUrl,
       driveFileId,
+      driveFolder: driveRes.driveFolder || 'Qurangfx-Backyard',
+      drivePath: driveRes.drivePath,
       driveUrl,
-      imgbbUrl,
-      thumbPreview,
+      fileName: driveRes.fileName,
+      file: driveRes.file,
+      lightPreview,
+      thumbPreview: lightPreview,
+      naturalWidth: naturalWidth || undefined,
+      naturalHeight: naturalHeight || undefined,
+      updatedAt: Date.now(),
+      imgbbUrl: opts.existingImgbbUrl || null,
       compressedBase64: compressed
     };
   } catch (e) {
@@ -2166,7 +2191,7 @@ window.uploadImageSmart = uploadImageSmart;
 
 async function uploadToImgBB(base64, opts = {}) {
   const res = await uploadImageSmart(base64, opts);
-  return res ? res.url : null;
+  return res ? (res.url || res.driveUrl) : null;
 }
 
 function fetchMiroImageViaExtension(url) {
@@ -2318,9 +2343,9 @@ window.uploadToImgBB = uploadToImgBB;
         img.src = compressed;
       });
 
-      const thumbPreview = typeof window.createMicroPreview === 'function'
-        ? await window.createMicroPreview(compressed)
-        : null;
+      const thumbPreview = typeof window.createLightPreview === 'function'
+        ? await window.createLightPreview(compressed, 420, 0.68)
+        : (typeof window.createMicroPreview === 'function' ? await window.createMicroPreview(compressed, 420, 0.68) : null);
 
       let w = dims.w, h = dims.h;
       if (w > 400) { h = Math.round((h / w) * 400); w = 400; }
@@ -2330,21 +2355,26 @@ window.uploadToImgBB = uploadToImgBB;
         await window.saveImageVaultBlob([`img_cid_${cardId}`], compressed);
       }
 
+      const maxZ = page.miroCards.reduce((m, c) => Math.max(m, Number((c && c.z) || 0)), 0);
       const card = {
         id: cardId,
         type: 'image',
-        imageUrl: compressed,
         label: (file.name || '').replace(/\.[^/.]+$/, ''),
         x: baseX + offsetX,
         y: baseY,
         w,
-        h
+        h,
+        z: maxZ + 1 + addedCards.length,
+        src: thumbPreview || '',
+        naturalWidth: dims.w,
+        naturalHeight: dims.h,
+        updatedAt: Date.now()
       };
       if (thumbPreview) card.thumbPreview = thumbPreview;
       if (targetCellKey) card.cell = targetCellKey;
 
       page.miroCards.push(card);
-      addedCards.push(card);
+      addedCards.push({ card, compressed });
       offsetX += w + 20;
     }
 
@@ -2358,12 +2388,18 @@ window.uploadToImgBB = uploadToImgBB;
       }
       if (typeof buildOutline === 'function') buildOutline();
 
-      // Upload all dropped images in background to Google Drive + ImgBB (never loses image!)
+      // Upload all dropped images in background to Google Drive Qurangfx-Backyard/miro/<pageId>/
       (async () => {
-        for (const c of addedCards) {
-          await localizeCardImageUrl(c);
+        let uploadedCount = 0;
+        for (const item of addedCards) {
+          const ok = await localizeCardImageUrl(item.card, page.id, item.compressed);
+          if (ok || item.card.driveFileId) uploadedCount++;
         }
-        if (typeof showToast === 'function') showToast(`☁️ تم حفظ ${addedCards.length} صورة على السحابة بنجاح!`, 2500);
+        if (uploadedCount > 0 && typeof showToast === 'function') {
+          showToast(`☁️ تم حفظ ${uploadedCount} صورة على Google Drive بنجاح!`, 2500);
+        } else if (typeof showToast === 'function') {
+          showToast('⚠️ تعذر الرفع التلقائي على Drive — الصور محفوظة محلياً مؤقتاً', 3500);
+        }
       })();
     }
     return true;
@@ -2405,8 +2441,94 @@ window.uploadToImgBB = uploadToImgBB;
   }
 })();
 
-// ─── Auto-fix & Cloud Backup of Images on Page Load ───
+// ─── Auto-fix, Localize & One-Time ImgBB -> Qurangfx-Backyard Drive Migration ───
 let _fixingBase64InProgress = false;
+const _migratedImgbbCardIds = new Set();
+
+function _resolveCardDriveId(card) {
+  if (!card) return null;
+  if (card.driveFileId) return card.driveFileId;
+  if (card.fileId) return card.fileId;
+  if (card.driveId) return card.driveId;
+  const extract = (u) => {
+    if (!u || typeof u !== 'string') return null;
+    const m1 = u.match(/googleusercontent\.com\/d\/([a-zA-Z0-9_-]{15,})/);
+    if (m1) return m1[1];
+    const m2 = u.match(/[?&]id=([a-zA-Z0-9_-]{15,})/);
+    if (m2 && u.includes('drive.google.com')) return m2[1];
+    const m3 = u.match(/drive\.google\.com\/file\/d\/([a-zA-Z0-9_-]{15,})/);
+    if (m3) return m3[1];
+    return null;
+  };
+  return extract(card.driveUrl) || extract(card.src) || extract(card.imageUrl) || extract(card.url) || null;
+}
+
+async function _applyDriveUploadToCard(card, res, page, opts = {}) {
+  if (!card || !res || !res.driveFileId) return false;
+  const nowTs = res.updatedAt || Date.now();
+  const isLegacyMigration = Boolean(opts.isLegacyMigration);
+  const patch = {
+    driveFileId: res.driveFileId,
+    driveFolder: res.driveFolder || 'Qurangfx-Backyard',
+    drivePath: res.drivePath,
+    driveUrl: res.driveUrl,
+    fileName: res.fileName,
+    file: res.file || res.fileName,
+    updatedAt: nowTs
+  };
+
+  card.driveFileId = patch.driveFileId;
+  card.driveFolder = patch.driveFolder;
+  card.drivePath = patch.drivePath;
+  card.driveUrl = patch.driveUrl;
+  card.fileName = patch.fileName;
+  card.file = patch.file;
+  card.updatedAt = nowTs;
+
+  if (res.naturalWidth && !card.naturalWidth) {
+    card.naturalWidth = res.naturalWidth;
+    patch.naturalWidth = res.naturalWidth;
+  }
+  if (res.naturalHeight && !card.naturalHeight) {
+    card.naturalHeight = res.naturalHeight;
+    patch.naturalHeight = res.naturalHeight;
+  }
+  if (res.lightPreview && !card.src && !isLegacyMigration) {
+    card.src = res.lightPreview;
+    patch.src = res.lightPreview;
+  }
+  if (res.thumbPreview && !card.thumbPreview && !isLegacyMigration) {
+    card.thumbPreview = res.thumbPreview;
+    patch.thumbPreview = res.thumbPreview;
+  }
+
+  // Strip multi-MB base64 strings from RTDB fields if any existed
+  if (card.imageUrl && card.imageUrl.startsWith('data:image')) {
+    card.imageUrl = res.url || '';
+    patch.imageUrl = card.imageUrl;
+  }
+  if (card.src && card.src.startsWith('data:image') && card.src.length > 80000 && res.lightPreview) {
+    card.src = res.lightPreview;
+    patch.src = res.lightPreview;
+  }
+  if (opts.existingImgbb && !card.imgbbUrl) {
+    card.imgbbUrl = opts.existingImgbb;
+    patch.imgbbUrl = opts.existingImgbb;
+  }
+
+  if (page && Array.isArray(page.miroCards) && typeof USER_ID !== 'undefined' && USER_ID && typeof firebase !== 'undefined') {
+    const idx = page.miroCards.findIndex(c => c && c.id === card.id);
+    if (idx !== -1) {
+      try {
+        const cardRef = `users/${USER_ID}/startmine_pages/${page.id}/miroCards/${idx}`;
+        await firebase.database().ref(cardRef).update(patch);
+      } catch (e) { console.warn('[QGFX-Sync] Firebase patch error:', e); }
+    }
+  }
+  if (typeof sv === 'function') sv();
+  return true;
+}
+
 async function _fixBase64ImagesOnPage() {
   if (_fixingBase64InProgress) return;
   _fixingBase64InProgress = true;
@@ -2437,13 +2559,19 @@ async function _fixBase64ImagesOnPage() {
         for (let i = 0; i < cards.length; i++) {
           const card = cards[i];
           if (!card) continue;
-          if (card.imageUrl && card.imageUrl !== '') continue;
+          const hasAnySource = card.driveFileId || card.fileId || card.driveId || card.src || card.url || card.imageUrl || card.img || card.thumb;
+          if (hasAnySource) continue;
           if (card.type === 'image' || card.type === 'grid') {
             const cachedCard = cachedCards.find(c => c && c.id === card.id);
-            if (cachedCard && cachedCard.imageUrl) {
-              card.imageUrl = cachedCard.imageUrl;
+            if (cachedCard) {
+              if (cachedCard.src) card.src = cachedCard.src;
+              if (cachedCard.imageUrl) card.imageUrl = cachedCard.imageUrl;
               if (cachedCard.driveFileId) card.driveFileId = cachedCard.driveFileId;
+              if (cachedCard.driveFolder) card.driveFolder = cachedCard.driveFolder;
+              if (cachedCard.drivePath) card.drivePath = cachedCard.drivePath;
               if (cachedCard.driveUrl) card.driveUrl = cachedCard.driveUrl;
+              if (cachedCard.fileName) card.fileName = cachedCard.fileName;
+              if (cachedCard.file) card.file = cachedCard.file;
               if (cachedCard.imgbbUrl) card.imgbbUrl = cachedCard.imgbbUrl;
               console.log('[ImgFix] 🔄 Recovered from cache:', card.id);
             }
@@ -2452,62 +2580,84 @@ async function _fixBase64ImagesOnPage() {
       }
     } catch (e) { /* cache recovery failed, continue */ }
 
-    // ── Step 2: Upload local/unhosted images to Google Drive + ImgBB ──
+    // ── Step 2: Upload local/unhosted & migrate legacy ImgBB images once to Qurangfx-Backyard/miro/<pageId>/ ──
     let successCount = 0;
     for (let i = 0; i < cards.length; i++) {
       const card = cards[i];
-      if (!card || !card.imageUrl) continue;
-      if (card.imageUrl.startsWith('blob:')) continue;
-      if (/miro\.com\/api/i.test(card.imageUrl)) continue;
+      if (!card || card.type !== 'image') continue;
 
-      // Normalize cards that already have Google Drive backup so Drive is always primary
-      if (card.driveFileId) {
-        if (!card.driveUrl) card.driveUrl = `https://lh3.googleusercontent.com/d/${card.driveFileId}`;
-        if (/ibb\.co|imgbb\.com/i.test(card.imageUrl)) {
-          if (!card.imgbbUrl) card.imgbbUrl = card.imageUrl;
-          card.imageUrl = card.driveUrl;
+      const existingDriveId = _resolveCardDriveId(card);
+      if (existingDriveId) {
+        card.driveFileId = existingDriveId;
+        if (!card.driveUrl || !/drive\.google\.com\/file\/d\//.test(card.driveUrl)) {
+          card.driveUrl = `https://drive.google.com/file/d/${existingDriveId}/view`;
         }
         continue;
       }
 
-      const isAlreadyCloud = /googleusercontent\.com|drive\.google\.com|imgbb\.com|imgur\.com|i\.ibb\.co/i.test(card.imageUrl);
-      if (isAlreadyCloud) continue;
+      const rawSource = card.src || card.url || card.imageUrl || card.img || card.thumb || card.imgbbUrl || '';
+      if (!rawSource || rawSource.startsWith('blob:') || /miro\.com\/api/i.test(rawSource)) continue;
+
+      const isImgBBSource = /ibb\.co|imgbb\.com/i.test(rawSource);
+      if (isImgBBSource && _migratedImgbbCardIds.has(card.id)) continue;
 
       let res = null;
-      if (card.imageUrl.startsWith('data:image')) {
-        res = await uploadImageSmart(card.imageUrl, { cardId: card.id, label: card.label });
-      } else if (card.imageUrl.startsWith('http://') || card.imageUrl.startsWith('https://')) {
-        res = await fetchAndUploadToImgBB(card.imageUrl, { cardId: card.id, label: card.label, returnDetails: true });
+      // Check IndexedDB Vault first for full-res local blob
+      if (typeof window.getImageVaultBlob === 'function' && typeof window.blobToDataUrl === 'function') {
+        const vaultBlob = await window.getImageVaultBlob([
+          card.id ? `img_cid_${card.id}` : null,
+          ...([card.src, card.url, card.imageUrl, card.img, card.thumb, card.imgbbUrl].filter(u => typeof u === 'string' && /^https?:/.test(u)))
+        ].filter(Boolean));
+        if (vaultBlob) {
+          const b64 = await window.blobToDataUrl(vaultBlob);
+          if (b64) {
+            if (isImgBBSource) _migratedImgbbCardIds.add(card.id);
+            res = await uploadImageSmart(b64, {
+              cardId: card.id,
+              pageId: page.id,
+              label: card.label || card.id,
+              naturalWidth: card.naturalWidth,
+              naturalHeight: card.naturalHeight,
+              existingImgbbUrl: isImgBBSource ? rawSource : null
+            });
+          }
+        }
       }
 
-      if (res && res.url) {
-        card.imageUrl = res.url;
-        if (res.driveFileId) card.driveFileId = res.driveFileId;
-        if (res.driveUrl) card.driveUrl = res.driveUrl;
-        if (res.imgbbUrl) card.imgbbUrl = res.imgbbUrl;
-        if (res.thumbPreview) card.thumbPreview = res.thumbPreview;
-        successCount++;
-
-        const imgEl = document.querySelector(`[data-cid="${card.id}"] .mi-img`)
-                   || document.querySelector(`[data-cid="${card.id}"] img`);
-        if (imgEl && imgEl.dataset.loadedOk !== '1' && !imgEl.src.startsWith('blob:') && !imgEl.src.startsWith('data:image')) {
-          imgEl.src = res.url;
+      if (!res) {
+        if (rawSource.startsWith('data:image')) {
+          res = await uploadImageSmart(rawSource, {
+            cardId: card.id,
+            pageId: page.id,
+            label: card.label || card.id,
+            naturalWidth: card.naturalWidth,
+            naturalHeight: card.naturalHeight
+          });
+        } else if (rawSource.startsWith('http://') || rawSource.startsWith('https://')) {
+          if (/googleusercontent\.com|drive\.google\.com/i.test(rawSource)) continue;
+          if (isImgBBSource) _migratedImgbbCardIds.add(card.id);
+          res = await fetchAndUploadToImgBB(rawSource, {
+            cardId: card.id,
+            pageId: page.id,
+            label: card.label || card.id,
+            naturalWidth: card.naturalWidth,
+            naturalHeight: card.naturalHeight,
+            existingImgbbUrl: isImgBBSource ? rawSource : null,
+            returnDetails: true
+          });
         }
+      }
 
-        try {
-          const cardRef = `users/${USER_ID}/startmine_pages/${page.id}/miroCards/${i}`;
-          const patch = { imageUrl: res.url };
-          if (res.driveFileId) patch.driveFileId = res.driveFileId;
-          if (res.driveUrl) patch.driveUrl = res.driveUrl;
-          if (res.imgbbUrl) patch.imgbbUrl = res.imgbbUrl;
-          if (res.thumbPreview) patch.thumbPreview = res.thumbPreview;
-          await firebase.database().ref(cardRef).update(patch);
-        } catch (e) { console.warn('[ImgFix] Card save error:', e); }
+      if (res && res.driveFileId) {
+        await _applyDriveUploadToCard(card, res, page, {
+          isLegacyMigration: isImgBBSource,
+          existingImgbb: isImgBBSource ? rawSource : null
+        });
+        successCount++;
       }
     }
     if (successCount > 0) {
-      sv();
-      if (typeof showToast === 'function') showToast(`☁️ تم تأمين ${successCount} صورة على السحابة!`, 3000);
+      if (typeof showToast === 'function') showToast(`☁️ تم تأمين ${successCount} صورة على Google Drive!`, 3000);
     }
   } catch (e) {
     console.warn('[ImgFix] Error:', e);
@@ -2518,70 +2668,77 @@ async function _fixBase64ImagesOnPage() {
 // Run 3s after page loads
 setTimeout(() => _fixBase64ImagesOnPage(), 3000);
 
-// ─── Localize & Upload Card Image to Google Drive + ImgBB ───
-async function localizeCardImageUrl(card) {
-  if (!card || !card.imageUrl) return;
-  if (card.driveFileId) {
-    if (!card.driveUrl) card.driveUrl = `https://lh3.googleusercontent.com/d/${card.driveFileId}`;
-    if (/ibb\.co|imgbb\.com/i.test(card.imageUrl)) {
-      if (!card.imgbbUrl) card.imgbbUrl = card.imageUrl;
-      card.imageUrl = card.driveUrl;
-    }
-    return;
-  }
-  if (/googleusercontent\.com|drive\.google\.com/i.test(card.imageUrl)) return;
-
-  const page = (window.D && Array.isArray(D.pages) && D.pages.find(p => p && Array.isArray(p.miroCards) && p.miroCards.some(c => c && c.id === card.id))) || cp();
-  if (!page || !page.miroCards) return;
-
-  const applyCloudResult = async (res) => {
-    if (!res || !res.url) return false;
-    card.imageUrl = res.url;
-    if (res.driveFileId) card.driveFileId = res.driveFileId;
-    if (res.driveUrl) card.driveUrl = res.driveUrl;
-    if (res.imgbbUrl) card.imgbbUrl = res.imgbbUrl;
-    if (res.thumbPreview) card.thumbPreview = res.thumbPreview;
-
-    const idx = page.miroCards.findIndex(c => c && c.id === card.id);
-    if (idx !== -1 && typeof USER_ID !== 'undefined' && USER_ID && typeof firebase !== 'undefined') {
-      try {
-        const cardRef = `users/${USER_ID}/startmine_pages/${page.id}/miroCards/${idx}`;
-        const patch = { imageUrl: res.url };
-        if (res.driveFileId) patch.driveFileId = res.driveFileId;
-        if (res.driveUrl) patch.driveUrl = res.driveUrl;
-        if (res.imgbbUrl) patch.imgbbUrl = res.imgbbUrl;
-        if (res.thumbPreview) patch.thumbPreview = res.thumbPreview;
-        await firebase.database().ref(cardRef).update(patch);
-      } catch (e) { console.warn('[ImgLocalize] Firebase save error:', e); }
-    }
-    sv();
-    const imgEl = document.querySelector(`[data-cid="${card.id}"] .mi-img`);
-    if (imgEl && imgEl.dataset.loadedOk !== '1' && !imgEl.src.startsWith('blob:') && !imgEl.src.startsWith('data:image')) {
-      imgEl.src = res.url;
+// ─── Localize & Upload Card Image to Google Drive Qurangfx-Backyard/miro/<pageId>/ ───
+async function localizeCardImageUrl(card, explicitPageId, fullBase64Override) {
+  if (!card) return false;
+  const existingDriveId = _resolveCardDriveId(card);
+  if (existingDriveId) {
+    card.driveFileId = existingDriveId;
+    if (!card.driveUrl || !/drive\.google\.com\/file\/d\//.test(card.driveUrl)) {
+      card.driveUrl = `https://drive.google.com/file/d/${existingDriveId}/view`;
     }
     return true;
-  };
-
-  if (card.imageUrl.startsWith('data:image')) {
-    const res = await uploadImageSmart(card.imageUrl, { cardId: card.id, label: card.label });
-    await applyCloudResult(res);
-    return;
   }
 
-  if (card.imageUrl.includes('miro.com/api')) {
-    try {
-      const base64 = await fetchMiroImageViaExtension(card.imageUrl);
-      if (base64) {
-        const res = await uploadImageSmart(base64, { cardId: card.id, label: card.label });
-        if (await applyCloudResult(res)) return;
-      }
-    } catch (extErr) {
-      console.warn('[ImgLocalize] Extension fetch failed, falling back to canvas:', extErr.message);
+  const page = (explicitPageId && window.D && Array.isArray(D.pages) && D.pages.find(p => p && p.id === explicitPageId))
+    || (window.D && Array.isArray(D.pages) && D.pages.find(p => p && Array.isArray(p.miroCards) && p.miroCards.some(c => c && c.id === card.id)))
+    || cp();
+  if (!page || !page.miroCards) return false;
+
+  const rawSource = fullBase64Override || card.imageUrl || card.src || card.url || card.img || card.thumb || '';
+  if (/googleusercontent\.com|drive\.google\.com/i.test(rawSource)) return false;
+
+  const isImgBBSource = /ibb\.co|imgbb\.com/i.test(rawSource);
+  const uploadOpts = {
+    cardId: card.id,
+    pageId: page.id,
+    label: card.label || card.id,
+    naturalWidth: card.naturalWidth,
+    naturalHeight: card.naturalHeight,
+    existingImgbbUrl: isImgBBSource ? rawSource : null,
+    returnDetails: true
+  };
+
+  let res = null;
+  if (fullBase64Override && fullBase64Override.startsWith('data:image')) {
+    res = await uploadImageSmart(fullBase64Override, uploadOpts);
+  } else if (typeof window.getImageVaultBlob === 'function' && typeof window.blobToDataUrl === 'function') {
+    const vaultBlob = await window.getImageVaultBlob([
+      card.id ? `img_cid_${card.id}` : null,
+      (card.src && /^https?:/.test(card.src)) ? card.src : null,
+      card.url,
+      card.imageUrl
+    ].filter(Boolean));
+    if (vaultBlob) {
+      const b64 = await window.blobToDataUrl(vaultBlob);
+      if (b64) res = await uploadImageSmart(b64, uploadOpts);
     }
   }
 
-  const res = await fetchAndUploadToImgBB(card.imageUrl, { cardId: card.id, label: card.label, returnDetails: true });
-  await applyCloudResult(res);
+  if (!res && rawSource) {
+    if (rawSource.startsWith('data:image')) {
+      res = await uploadImageSmart(rawSource, uploadOpts);
+    } else if (rawSource.includes('miro.com/api')) {
+      try {
+        const base64 = await fetchMiroImageViaExtension(rawSource);
+        if (base64) res = await uploadImageSmart(base64, uploadOpts);
+      } catch (extErr) {
+        console.warn('[ImgLocalize] Extension fetch failed, falling back to canvas:', extErr.message);
+      }
+    }
+    if (!res && /^https?:\/\//i.test(rawSource)) {
+      res = await fetchAndUploadToImgBB(rawSource, uploadOpts);
+    }
+  }
+
+  if (res && res.driveFileId) {
+    await _applyDriveUploadToCard(card, res, page, {
+      isLegacyMigration: isImgBBSource,
+      existingImgbb: isImgBBSource ? rawSource : null
+    });
+    return true;
+  }
+  return false;
 }
 
 // ─── Text Widget ───
@@ -3324,19 +3481,34 @@ document.addEventListener('keydown', (e) => {
                     if (typeof window.saveImageVaultBlob === 'function') {
                       await window.saveImageVaultBlob([`img_cid_${cardId}`], compressed);
                     }
-                    const thumbPreview = typeof window.createMicroPreview === 'function'
-                      ? await window.createMicroPreview(compressed)
-                      : null;
+                    const thumbPreview = typeof window.createLightPreview === 'function'
+                      ? await window.createLightPreview(compressed, 420, 0.68)
+                      : (typeof window.createMicroPreview === 'function' ? await window.createMicroPreview(compressed, 420, 0.68) : null);
 
-                    const card = { id: cardId, type: 'image', w, h, x: coords.x - w / 2, y: coords.y - h / 2, imageUrl: compressed };
+                    const maxZ = page.miroCards.reduce((m, c) => Math.max(m, Number((c && c.z) || 0)), 0);
+                    const card = {
+                      id: cardId,
+                      type: 'image',
+                      w,
+                      h,
+                      z: maxZ + 1,
+                      x: coords.x - w / 2,
+                      y: coords.y - h / 2,
+                      src: thumbPreview || '',
+                      naturalWidth: dims.w,
+                      naturalHeight: dims.h,
+                      updatedAt: Date.now()
+                    };
                     if (thumbPreview) card.thumbPreview = thumbPreview;
                     if (coords.cell) card.cell = coords.cell;
 
                     page.miroCards.push(card);
                     sv(); buildMiroCanvas(); buildOutline();
                     window._lastMiroPasteTime = Date.now();
-                    if (typeof showToast === 'function') showToast('📥 تم لصق الصورة وجاري حفظها سحابياً...', 2500);
-                    localizeCardImageUrl(card);
+                    if (typeof showToast === 'function') showToast('📥 تم لصق الصورة وجاري رفعها إلى Google Drive...', 2500);
+                    localizeCardImageUrl(card, page.id, compressed).then((ok) => {
+                      if (ok && typeof showToast === 'function') showToast('☁️ تم حفظ الصورة على Google Drive بنجاح!', 2000);
+                    }).catch(() => {});
                     return;
                   }
                 }
@@ -4155,12 +4327,30 @@ document.addEventListener('paste', (e) => {
                     
                     card.w = Math.min(dimensions.w, 800);
                     card.h = Math.round(card.w * (dimensions.h / dimensions.w));
-                    
-                    const imgbbUrl = await uploadToImgBB(base64);
-                    if (imgbbUrl) {
-                      card.imageUrl = imgbbUrl;
+                    card.naturalWidth = dimensions.w;
+                    card.naturalHeight = dimensions.h;
+
+                    const compressedMiro = await compressBase64(base64);
+                    const upRes = await uploadImageSmart(compressedMiro, {
+                      cardId: card.id,
+                      pageId: page.id,
+                      label: card.label || card.id,
+                      naturalWidth: dimensions.w,
+                      naturalHeight: dimensions.h
+                    });
+                    if (upRes && upRes.driveFileId) {
+                      delete card.imageUrl;
+                      card.driveFileId = upRes.driveFileId;
+                      card.driveFolder = upRes.driveFolder || 'Qurangfx-Backyard';
+                      card.drivePath = upRes.drivePath;
+                      card.driveUrl = upRes.driveUrl;
+                      card.fileName = upRes.fileName;
+                      card.file = upRes.file;
+                      card.src = upRes.lightPreview || '';
+                      if (upRes.thumbPreview) card.thumbPreview = upRes.thumbPreview;
+                      card.updatedAt = upRes.updatedAt || Date.now();
                       successCount++;
-                      console.log('[PASTE QUEUE] Upgraded card to ImgBB:', card.id, imgbbUrl);
+                      console.log('[PASTE QUEUE] Upgraded card to Drive:', card.id, upRes.driveFileId);
                     }
                   }
                 } catch (err) {
@@ -4399,14 +4589,33 @@ document.addEventListener('paste', (e) => {
           }
 
           const cardId = uid();
-          if (initialUrl.startsWith('data:image') && typeof window.saveImageVaultBlob === 'function') {
-            await window.saveImageVaultBlob([`img_cid_${cardId}`], initialUrl);
+          let fullDataUrlForUpload = null;
+          if (initialUrl.startsWith('data:image')) {
+            fullDataUrlForUpload = initialUrl;
+            if (typeof window.saveImageVaultBlob === 'function') {
+              await window.saveImageVaultBlob([`img_cid_${cardId}`], initialUrl);
+            }
           }
-          const thumbPreview = (initialUrl.startsWith('data:image') && typeof window.createMicroPreview === 'function')
-            ? await window.createMicroPreview(initialUrl)
-            : null;
+          const thumbPreview = (initialUrl.startsWith('data:image') && typeof window.createLightPreview === 'function')
+            ? await window.createLightPreview(initialUrl, 420, 0.68)
+            : ((initialUrl.startsWith('data:image') && typeof window.createMicroPreview === 'function')
+                ? await window.createMicroPreview(initialUrl, 420, 0.68)
+                : null);
 
-          const card = { id: cardId, type: 'image', w, h, x: cx - w / 2, y: cy - h / 2, imageUrl: initialUrl };
+          const maxZ = page.miroCards.reduce((m, c) => Math.max(m, Number((c && c.z) || 0)), 0);
+          const card = {
+            id: cardId,
+            type: 'image',
+            w,
+            h,
+            z: maxZ + 1,
+            x: cx - w / 2,
+            y: cy - h / 2,
+            src: initialUrl.startsWith('data:image') ? (thumbPreview || '') : initialUrl,
+            naturalWidth: natW,
+            naturalHeight: natH,
+            updatedAt: Date.now()
+          };
           if (thumbPreview) card.thumbPreview = thumbPreview;
           if (targetCellKey) {
             card.cell = targetCellKey;
@@ -4417,10 +4626,10 @@ document.addEventListener('paste', (e) => {
           sv();
           triggerRender();
 
-          if (typeof showToast === 'function') showToast('📥 تم لصق الصورة وجاري رفعها للسحابة...', 2500);
-          localizeCardImageUrl(card).then(() => {
-            if (card.driveFileId || /googleusercontent\.com|ibb\.co|imgbb\.com/i.test(card.imageUrl || '')) {
-              if (typeof showToast === 'function') showToast('☁️ تم حفظ الصورة على السحابة بنجاح!', 2000);
+          if (typeof showToast === 'function') showToast('📥 تم لصق الصورة وجاري رفعها إلى Google Drive...', 2500);
+          localizeCardImageUrl(card, page.id, fullDataUrlForUpload).then((ok) => {
+            if (ok || card.driveFileId) {
+              if (typeof showToast === 'function') showToast('☁️ تم حفظ الصورة على Google Drive بنجاح!', 2000);
             }
           }).catch(() => {});
         };
@@ -4429,12 +4638,13 @@ document.addEventListener('paste', (e) => {
           if (resolvedUrl.startsWith('http://') || resolvedUrl.startsWith('https://')) {
             const coords = getPasteTargetCoords(page);
             if (!page.miroCards) page.miroCards = [];
-            const card = { id: uid(), type: 'image', w: 300, h: 220, x: coords.x - 150, y: coords.y - 110, imageUrl: resolvedUrl };
+            const maxZ = page.miroCards.reduce((m, c) => Math.max(m, Number((c && c.z) || 0)), 0);
+            const card = { id: uid(), type: 'image', w: 300, h: 220, z: maxZ + 1, x: coords.x - 150, y: coords.y - 110, src: resolvedUrl, updatedAt: Date.now() };
             if (coords.cell) card.cell = coords.cell;
             page.miroCards.push(card);
             sv();
             triggerRender();
-            localizeCardImageUrl(card);
+            localizeCardImageUrl(card, page.id);
           }
         };
         img.src = resolvedUrl;

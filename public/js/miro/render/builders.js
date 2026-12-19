@@ -18,16 +18,26 @@
       const sigObj = {};
       const keys = Object.keys(card).sort();
       const includeSize = (card.type === 'shape' || card.type === 'pen' || card.type === 'grid');
+      const resolvedDriveId = card.driveFileId || card.fileId || card.driveId || '';
       for (let i = 0; i < keys.length; i++) {
         const k = keys[i];
         if (k === 'x' || k === 'y' || k === 'z' || k === 'zIndex') continue;
-        if (k === 'driveFileId' || k === 'driveUrl' || k === 'imgbbUrl' || k === 'thumbPreview') continue;
+        if (
+          k === 'driveFileId' || k === 'fileId' || k === 'driveId' ||
+          k === 'driveUrl' || k === 'driveFolder' || k === 'drivePath' ||
+          k === 'fileName' || k === 'file' ||
+          k === 'imgbbUrl' || k === 'thumbPreview' ||
+          k === 'naturalWidth' || k === 'naturalHeight' || k === 'updatedAt'
+        ) continue;
         if (!includeSize && (k === 'w' || k === 'h')) continue;
-        if (card.type === 'image' && k === 'imageUrl') {
-          sigObj[k] = card.driveFileId ? ('drive:' + card.driveFileId) : (card[k] ? 'has_img' : '');
+        if (card.type === 'image' && (k === 'imageUrl' || k === 'src' || k === 'url' || k === 'img' || k === 'thumb')) {
           continue;
         }
         sigObj[k] = card[k];
+      }
+      if (card.type === 'image') {
+        const candidate = card.src || card.url || card.imageUrl || card.img || card.thumb || card.imgbbUrl || '';
+        sigObj.__imgSource = resolvedDriveId ? ('drive:' + resolvedDriveId) : (candidate ? 'src:' + String(candidate).slice(0, 64) : '');
       }
       return JSON.stringify(sigObj);
     } catch (e) {
@@ -266,13 +276,18 @@
       console.error('[BUILD MIRO CANVAS FATAL]', fatal);
       if (typeof showToast === 'function') showToast('❌ Canvas render crashed: ' + fatal.message, 8000);
     }
-    // Auto-fix any unhosted/base64 images on this page (only if needed)
+    // Auto-fix any unhosted/base64 or legacy ImgBB images on this page (only if lacking Drive ID)
     if (typeof _fixBase64ImagesOnPage === 'function' && Array.isArray(page.miroCards)) {
-      const needsFix = page.miroCards.some(c => c && (c.type === 'image' || c.type === 'grid') && (
-        !c.imageUrl ||
-        c.imageUrl.startsWith('data:image') ||
-        (!c.driveFileId && !/googleusercontent\.com|drive\.google\.com/i.test(c.imageUrl))
-      ));
+      const needsFix = page.miroCards.some(c => {
+        if (!c || (c.type !== 'image' && c.type !== 'grid')) return false;
+        if (c.type === 'grid') {
+          return Array.isArray(c.cells) && c.cells.some(cell => cell && cell.imgSrc && cell.imgSrc.startsWith('data:image'));
+        }
+        const drvId = c.driveFileId || c.fileId || c.driveId;
+        if (drvId) return false;
+        const primaryUrl = c.src || c.url || c.imageUrl || c.img || c.thumb || c.imgbbUrl || '';
+        return Boolean(primaryUrl && !/googleusercontent\.com|drive\.google\.com/i.test(primaryUrl));
+      });
       if (needsFix) {
         clearTimeout(window._fixBase64Timer);
         window._fixBase64Timer = setTimeout(_fixBase64ImagesOnPage, 1200);

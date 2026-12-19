@@ -5662,39 +5662,47 @@ window.triggerImageMigration = async function () {
         : Object.entries(cardsRaw);
 
       for (const [cardKey, card] of cardEntries) {
-        if (!card || !card.imageUrl) continue;
+        if (!card || card.type !== 'image') continue;
+        const rawSource = card.src || card.url || card.imageUrl || card.img || card.thumb || card.imgbbUrl || '';
 
+        const extractId = (u) => {
+          if (!u || typeof u !== 'string') return null;
+          return (u.match(/googleusercontent\.com\/d\/([a-zA-Z0-9_-]{15,})/)
+            || (u.includes('drive.google.com') && u.match(/[?&]id=([a-zA-Z0-9_-]{15,})/))
+            || u.match(/drive\.google\.com\/file\/d\/([a-zA-Z0-9_-]{15,})/))?.[1] || null;
+        };
         const detectedDriveId = card.driveFileId
-          || (card.driveUrl && (card.driveUrl.match(/googleusercontent\.com\/d\/([a-zA-Z0-9_-]+)/) || card.driveUrl.match(/[?&]id=([a-zA-Z0-9_-]+)/))?.[1])
-          || (card.imageUrl && (card.imageUrl.match(/googleusercontent\.com\/d\/([a-zA-Z0-9_-]+)/) || card.imageUrl.match(/[?&]id=([a-zA-Z0-9_-]+)/))?.[1])
+          || card.fileId
+          || card.driveId
+          || extractId(card.driveUrl)
+          || extractId(card.src)
+          || extractId(card.imageUrl)
+          || extractId(card.url)
           || null;
         const hasDriveBackup = Boolean(detectedDriveId);
         if (hasDriveBackup) {
-          const canonicalDriveUrl = `https://lh3.googleusercontent.com/d/${detectedDriveId}`;
+          const canonicalViewUrl = `https://drive.google.com/file/d/${detectedDriveId}/view`;
           const basePath = `users/${USER_ID}/startmine_pages/${pageId}/miroCards/${cardKey}`;
           if (!card.driveFileId) {
             card.driveFileId = detectedDriveId;
             pendingUpdates[`${basePath}/driveFileId`] = detectedDriveId;
           }
-          if (card.driveUrl !== canonicalDriveUrl) {
-            card.driveUrl = canonicalDriveUrl;
-            pendingUpdates[`${basePath}/driveUrl`] = canonicalDriveUrl;
+          if (!card.driveUrl || !/drive\.google\.com\/file\/d\//.test(card.driveUrl)) {
+            card.driveUrl = canonicalViewUrl;
+            pendingUpdates[`${basePath}/driveUrl`] = canonicalViewUrl;
           }
-          if (/ibb\.co|imgbb\.com/i.test(card.imageUrl)) {
-            if (!card.imgbbUrl) {
-              card.imgbbUrl = card.imageUrl;
-              pendingUpdates[`${basePath}/imgbbUrl`] = card.imageUrl;
-            }
-            card.imageUrl = canonicalDriveUrl;
-            pendingUpdates[`${basePath}/imageUrl`] = canonicalDriveUrl;
+          if (!card.driveFolder) {
+            card.driveFolder = 'Qurangfx-Backyard';
+            pendingUpdates[`${basePath}/driveFolder`] = 'Qurangfx-Backyard';
           }
           totalAlreadyDrive++;
           continue;
         }
 
-        const isBase64 = card.imageUrl.startsWith('data:image');
-        const isBlob = card.imageUrl.startsWith('blob:');
-        const isExternalUrl = card.imageUrl.startsWith('http://') || card.imageUrl.startsWith('https://');
+        if (!rawSource) continue;
+        const isBase64 = rawSource.startsWith('data:image');
+        const isBlob = rawSource.startsWith('blob:');
+        const isExternalUrl = rawSource.startsWith('http://') || rawSource.startsWith('https://');
         const isLocalPath = !isBase64 && !isBlob && !isExternalUrl;
 
         if (isBlob) {
@@ -5703,7 +5711,7 @@ window.triggerImageMigration = async function () {
         }
 
         if (isBase64 || isLocalPath || isExternalUrl) {
-          queue.push({ pageId, cardKey, card, isBase64, isExternalUrl, isLocalPath });
+          queue.push({ pageId, cardKey, card, rawSource, isBase64, isExternalUrl, isLocalPath });
         }
       }
     }
@@ -5729,7 +5737,7 @@ window.triggerImageMigration = async function () {
         break;
       }
 
-      const { pageId, cardKey, card, isBase64, isExternalUrl, isLocalPath } = queue[idx];
+      const { pageId, cardKey, card, rawSource, isBase64, isExternalUrl, isLocalPath } = queue[idx];
       const currentNum = idx + 1;
       const statusText = `⏳ تأمين ${currentNum} / ${totalFound} (حُفظ ${totalUploaded}) — اضغط للإيقاف`;
       if (btn) btn.textContent = statusText;
@@ -5740,17 +5748,21 @@ window.triggerImageMigration = async function () {
       }
 
       try {
-        // Strict 22-second per-image timeout so no single image (#366 or any other) can ever hang the loop
+        // Strict 22-second per-image timeout so no single image can hang the loop
         const uploadRes = await Promise.race([
           (async () => {
             let res = null;
-            const existingImgbb = /ibb\.co|imgbb\.com/i.test(card.imageUrl) ? card.imageUrl : (card.imgbbUrl || null);
+            const existingImgbb = /ibb\.co|imgbb\.com/i.test(rawSource) ? rawSource : (card.imgbbUrl || null);
 
             // 1. Check Local IndexedDB Vault first
             if (typeof window.getImageVaultBlob === 'function' && typeof window.blobToDataUrl === 'function') {
               const vaultBlob = await window.getImageVaultBlob([
                 card.id ? `img_cid_${card.id}` : null,
+                (card.src && /^https?:/.test(card.src)) ? card.src : null,
+                card.url,
                 card.imageUrl,
+                card.img,
+                card.thumb,
                 card.imgbbUrl
               ].filter(Boolean));
               if (vaultBlob) {
@@ -5758,25 +5770,34 @@ window.triggerImageMigration = async function () {
                 if (b64 && typeof window.uploadImageSmart === 'function') {
                   res = await window.uploadImageSmart(b64, {
                     cardId: card.id,
+                    pageId,
                     label: card.label || card.id,
+                    naturalWidth: card.naturalWidth,
+                    naturalHeight: card.naturalHeight,
                     existingImgbbUrl: existingImgbb
                   });
                 }
               }
             }
 
-            // 2. Otherwise upload from Base64 or fetch from external URL (ImgBB, etc.)
+            // 2. Otherwise upload from Base64 or fetch from external URL (ImgBB, etc.) into Qurangfx-Backyard/miro/<pageId>/
             if (!res) {
               if (isBase64 && typeof window.uploadImageSmart === 'function') {
-                res = await window.uploadImageSmart(card.imageUrl, {
+                res = await window.uploadImageSmart(rawSource, {
                   cardId: card.id,
+                  pageId,
                   label: card.label || card.id,
+                  naturalWidth: card.naturalWidth,
+                  naturalHeight: card.naturalHeight,
                   existingImgbbUrl: existingImgbb
                 });
               } else if ((isExternalUrl || isLocalPath) && typeof window.fetchAndUploadToImgBB === 'function') {
-                res = await window.fetchAndUploadToImgBB(card.imageUrl, {
+                res = await window.fetchAndUploadToImgBB(rawSource, {
                   cardId: card.id,
+                  pageId,
                   label: card.label || card.id,
+                  naturalWidth: card.naturalWidth,
+                  naturalHeight: card.naturalHeight,
                   existingImgbbUrl: existingImgbb,
                   returnDetails: true
                 });
@@ -5790,33 +5811,52 @@ window.triggerImageMigration = async function () {
           }, 22000))
         ]);
 
-        const finalUrl = uploadRes && typeof uploadRes === 'object' ? uploadRes.url : uploadRes;
-        if (finalUrl) {
-          const oldUrl = card.imageUrl;
-          card.imageUrl = finalUrl;
+        if (uploadRes && typeof uploadRes === 'object' && uploadRes.driveFileId) {
           const basePath = `users/${USER_ID}/startmine_pages/${pageId}/miroCards/${cardKey}`;
-          pendingUpdates[`${basePath}/imageUrl`] = finalUrl;
-          if (uploadRes && typeof uploadRes === 'object') {
-            if (uploadRes.driveFileId) {
-              card.driveFileId = uploadRes.driveFileId;
-              pendingUpdates[`${basePath}/driveFileId`] = uploadRes.driveFileId;
-            }
-            if (uploadRes.driveUrl) {
-              card.driveUrl = uploadRes.driveUrl;
-              pendingUpdates[`${basePath}/driveUrl`] = uploadRes.driveUrl;
-            }
-            const imgbbKeep = uploadRes.imgbbUrl || (/ibb\.co|imgbb\.com/i.test(oldUrl) ? oldUrl : null);
-            if (imgbbKeep) {
-              card.imgbbUrl = imgbbKeep;
-              pendingUpdates[`${basePath}/imgbbUrl`] = imgbbKeep;
-            }
-            if (uploadRes.thumbPreview) {
-              card.thumbPreview = uploadRes.thumbPreview;
-              pendingUpdates[`${basePath}/thumbPreview`] = uploadRes.thumbPreview;
-            }
+          const nowTs = uploadRes.updatedAt || Date.now();
+          card.driveFileId = uploadRes.driveFileId;
+          card.driveFolder = uploadRes.driveFolder || 'Qurangfx-Backyard';
+          card.drivePath = uploadRes.drivePath;
+          card.driveUrl = uploadRes.driveUrl;
+          card.fileName = uploadRes.fileName;
+          card.file = uploadRes.file || uploadRes.fileName;
+          card.updatedAt = nowTs;
+
+          pendingUpdates[`${basePath}/driveFileId`] = card.driveFileId;
+          pendingUpdates[`${basePath}/driveFolder`] = card.driveFolder;
+          pendingUpdates[`${basePath}/drivePath`] = card.drivePath;
+          pendingUpdates[`${basePath}/driveUrl`] = card.driveUrl;
+          pendingUpdates[`${basePath}/fileName`] = card.fileName;
+          pendingUpdates[`${basePath}/file`] = card.file;
+          pendingUpdates[`${basePath}/updatedAt`] = nowTs;
+
+          if (uploadRes.naturalWidth && !card.naturalWidth) {
+            card.naturalWidth = uploadRes.naturalWidth;
+            pendingUpdates[`${basePath}/naturalWidth`] = uploadRes.naturalWidth;
+          }
+          if (uploadRes.naturalHeight && !card.naturalHeight) {
+            card.naturalHeight = uploadRes.naturalHeight;
+            pendingUpdates[`${basePath}/naturalHeight`] = uploadRes.naturalHeight;
+          }
+          if (card.imageUrl && card.imageUrl.startsWith('data:image')) {
+            card.imageUrl = uploadRes.url || '';
+            pendingUpdates[`${basePath}/imageUrl`] = card.imageUrl;
+          }
+          if (card.src && card.src.startsWith('data:image') && card.src.length > 80000 && uploadRes.lightPreview) {
+            card.src = uploadRes.lightPreview;
+            pendingUpdates[`${basePath}/src`] = uploadRes.lightPreview;
+          }
+          const imgbbKeep = uploadRes.imgbbUrl || (/ibb\.co|imgbb\.com/i.test(rawSource) ? rawSource : null);
+          if (imgbbKeep) {
+            card.imgbbUrl = imgbbKeep;
+            pendingUpdates[`${basePath}/imgbbUrl`] = imgbbKeep;
+          }
+          if (uploadRes.thumbPreview && !card.thumbPreview) {
+            card.thumbPreview = uploadRes.thumbPreview;
+            pendingUpdates[`${basePath}/thumbPreview`] = uploadRes.thumbPreview;
           }
           totalUploaded++;
-          console.log(`[Migration] ✅ (${currentNum}/${totalFound}) Secured card ${card.id} on page ${pageId}`);
+          console.log(`[Migration] ✅ (${currentNum}/${totalFound}) Secured card ${card.id} on page ${pageId} -> ${card.drivePath}`);
 
           // Flush incrementally every 10 secured images so progress is never lost
           if (totalUploaded % 10 === 0) {
